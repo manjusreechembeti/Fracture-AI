@@ -1,0 +1,207 @@
+@import "tailwindcss";
+@import "@designcodeio/threeui/style.css";
+
+@custom-variant dark (&:where(.dark, .dark *));
+@custom-variant light (&:where(.light, .light *));
+
+@theme {
+  /* Official FractureAI Brand Color Palette */
+  --color-classic-blue: #0A1828;
+  --color-turquoise: #178582;
+  --color-champagne-gold: #BFA181;
+  --color-light-bg: #F5F3EF;
+  --color-white-surface: #FFFFFF;
+  --color-dark-card: #15283A;
+  --color-secondary-text: #D5DCE1;
+
+  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+}
+
+:root,
+html.dark {
+  --brand-primary: #0A1828;
+  --brand-accent: #178582;
+  --brand-accent-hover: #136D6A;
+  --brand-gold: #BFA181;
+
+  --bg-canvas: #0A1828;
+  --bg-surface: #15283A;
+  --bg-surface-alt: #0F2031;
+  --bg-header: rgba(10, 24, 40, 0.88);
+  --bg-sidebar: #0A1828;
+  --bg-input: rgba(10, 24, 40, 0.78);
+  --bg-pill: rgba(21, 40, 58, 0.85);
+
+  --text-primary: #FFFFFF;
+  --text-secondary: #D5DCE1;
+  --text-muted: #9BAAB5;
+
+  --border-subtle: rgba(213, 220, 225, 0.14);
+  --border-gold: rgba(191, 161, 129, 0.28);
+  --border-accent: rgba(23, 133, 130, 0.45);
+
+  --card-shadow: 0 14px 36px -14px rgba(4, 10, 18, 0.65);
+  --status-success: #178582;
+  --status-warning: #D97706;
+  --status-error: #DC2626;
+
+  color-scheme: dark;
+}
+
+html.light {
+  --brand-primary: #0A1828;
+  --brand-accent: #178582;
+  --brand-accent-hover: #136D6A;
+  --brand-gold: #BFA181;
+
+  --bg-canvas: #F5F3EF;
+  --bg-surface: #FFFFFF;
+  --bg-surface-alt: #FAF8F4;
+  --bg-header: rgba(255, 255, 255, 0.92);
+  --bg-sidebar: #FFFFFF;
+  --bg-input: #FFFFFF;
+  --bg-pill: #F5F3EF;
+
+  --text-primary: #0A1828;
+  --text-secondary: #33485C;
+  --text-muted: #5C6F80;
+
+  --border-subtle: #E2DDD4;
+  --border-gold: rgba(191, 161, 129, 0.42);
+  --border-accent: rgba(23, 133, 130, 0.45);
+
+  --card-shadow: 0 6px 24px -6px rgba(10, 24, 40, 0.08);
+  --status-success: #15803D;
+  --status-warning: #B45309;
+  --status-error: #DC2626;
+
+  color-scheme: light;
+}
+
+html {
+  scroll-behavior: smooth;
+  font-family: var(--font-sans);
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+}
+
+body {
+  margin: 0;
+  padding: 0;
+  min-height: 100vh;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  overflow-x: hidden;
+  transition: background-color 0.25s ease, color 0.25s ease;
+}
+
+/* Override ThreeUI default background so FractureAI canvas tones remain pure */
+.threeui-background,
+.threeui-background.dot-matrix {
+  background: transparent !important;
+}
+
+/* Reusable FractureAI Surface Card */
+.fracture-card {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  box-shadow: var(--card-shadow);
+  transition: border-color 0.25s ease, box-shadow 0.25s ease, background-color 0.25s ease;
+}
+
+.fracture-card:hover {
+  border-color: var(--border-accent);
+}
+
+/* Uiverse-adapted Shimmer CTA Button */
+.uiverse-pulse-btn {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+}
+
+.uiverse-pulse-btn::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  transform: translateX(-100%);
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.18), transparent);
+  transition: transform 0.75s cubic-bezier(0.22, 1, 0.36, 1);
+  pointer-events: none;
+}
+
+.uiverse-pulse-btn:hover:not(:disabled)::after {
+  transform: translateX(100%);
+}
+
+/* Uiverse-adapted Radar Scanner Loader */
+@keyframes radarSweep {
+  0% { transform: rotate(0deg); }
+  100% { transform: rotate(360deg); }
+}
+
+@keyframes scanBeam {
+  0% { top: 0%; opacity: 0; }
+  20% { opacity: 0.75; }
+  80% { opacity: 0.75; }
+  100% { top: 100%; opacity: 0; }
+}
+
+@keyframes shimmerSkeleton {
+  0% { background-position: -200% 0; }
+  100% { background-position: 200% 0; }
+}
+
+.animate-radar-sweep {
+  animation: radarSweep 2.4s linear infinite;
+}
+
+.animate-scan-beam {
+  animation: scanBeam 2.8s ease-in-out infinite;
+}
+
+.uiverse-skeleton {
+  background: linear-gradient(
+    90deg,
+    var(--bg-surface) 25%,
+    var(--bg-surface-alt) 50%,
+    var(--bg-surface) 75%
+  );
+  background-size: 200% 100%;
+  animation: shimmerSkeleton 1.6s ease-in-out infinite;
+}
+
+/* Scrollbar styling aligned with FractureAI palette */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(23, 133, 130, 0.35);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #178582;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .animate-radar-sweep,
+  .animate-scan-beam,
+  .uiverse-skeleton,
+  .animate-pulse,
+  .animate-ping,
+  .animate-spin {
+    animation: none !important;
+  }
+  .uiverse-pulse-btn::after {
+    display: none;
+  }
+}

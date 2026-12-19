@@ -1,0 +1,10 @@
+# Runtime dependencies for Hugging Face Gradio ZeroGPU Space (Python 3.12, Gradio 6.34.0)
+# Note: Do not pin `gradio` or `spaces`; both are managed by the Space SDK and ZeroGPU runtime.
+torch>=2.8.0
+torchvision
+onnxruntime>=1.17.0
+opencv-python-headless>=4.8.0
+pillow>=10.0.0
+numpy>=1.24.0
+requests>=2.31.0
+python-dotenv>=1.0.0

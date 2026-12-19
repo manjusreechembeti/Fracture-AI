@@ -1,10 +1,10 @@
 @echo off
-title MURA X-Ray AI Diagnostics
-color 0B
+title FractureAI — Production AI Server
+cd /d D:\FractureAI
 echo ============================================================
-echo   MURA X-RAY AI DIAGNOSTICS - DUAL-MODEL COMPARATIVE SYSTEM
+echo   FRACTUREAI - DIRECT PY-TORCH ^& ONNX PRODUCTION SERVER
 echo ============================================================
-echo Starting Flask Server and opening Web Dashboard...
+echo Starting Waitress WSGI server on http://127.0.0.1:5000 ...
 echo.
 python start.py
 pause

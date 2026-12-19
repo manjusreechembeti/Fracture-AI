@@ -1,0 +1,10 @@
+.git
+.env
+.env.*
+frontend/node_modules
+**/__pycache__
+**/*.pyc
+backend/models/*.pth
+backend/models/*.onnx
+backend/models/*.pt
+backend/models/*.downloading
