@@ -610,23 +610,28 @@ export async function checkBackendHealth(
     }
   }
 
+  const isLocalBackend = !baseUrl;
   const isTemporaryGatewayError = isTemporaryBackendStatus(lastError?.httpStatus);
-  const isWakingUp = isTemporaryGatewayError || isTransientHealthError(lastError);
+  const isWakingUp = !isLocalBackend && (isTemporaryGatewayError || isTransientHealthError(lastError));
   return {
     status: "offline",
-    health_state: isTemporaryGatewayError ? "waking" : "offline",
+    health_state: isWakingUp && isTemporaryGatewayError ? "waking" : "offline",
     server_online: false,
     inference_ready: false,
     all_models_ready: false,
     is_waking_up: isWakingUp,
     active_mode: "offline",
     inference_source: "Unavailable",
-    mode_label: isTemporaryGatewayError
+    mode_label: isLocalBackend
+      ? "Local Flask Server Stopped"
+      : isTemporaryGatewayError
       ? "Inference Space Waking Up"
       : isWakingUp
       ? "Space Waking or Unreachable"
       : "Inference API Unavailable",
-    message: isTemporaryGatewayError
+    message: isLocalBackend
+      ? "Local Flask server on 127.0.0.1:5000 is not running (closing Antigravity stops tasks launched inside it). Run Start_FractureAI.bat for standalone local hosting, or use https://fracture-ai-phi.vercel.app."
+      : isTemporaryGatewayError
       ? `Hugging Face inference Space is waking up from sleep or restarting (HTTP ${lastError.httpStatus}). Free Spaces sleep after inactivity and typically take 30–60 seconds to initialize.`
       : isWakingUp
       ? "Could not reach the AI inference Space yet. If it was sleeping due to inactivity, waking up can take 30–60 seconds."
@@ -985,13 +990,19 @@ function buildGradioHttpError(status, stageLabel, rawBody = "") {
 
 const SSE_TRANSIENT_RETRY_DELAY_MS = 1500;
 
-async function submitGradioInferenceJob(endpointName, remotePath, originalName, threshold) {
+async function submitGradioInferenceJob(
+  endpointName,
+  remotePath,
+  originalName,
+  threshold,
+  baseUrl = API_BASE_URL
+) {
   let lastError = null;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     let callRes;
     try {
       callRes = await fetchWithTimeout(
-        `${API_BASE_URL}/gradio_api/call/${endpointName}`,
+        `${baseUrl}/gradio_api/call/${endpointName}`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -1062,13 +1073,17 @@ async function submitGradioInferenceJob(endpointName, remotePath, originalName, 
   throw lastError || new Error("Failed to submit AI inference job.");
 }
 
-async function readGradioSseResultForEvent(endpointName, eventId) {
+async function readGradioSseResultForEvent(
+  endpointName,
+  eventId,
+  baseUrl = API_BASE_URL
+) {
   let lastError = null;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     let sseRes;
     try {
       sseRes = await fetchWithTimeout(
-        `${API_BASE_URL}/gradio_api/call/${endpointName}/${eventId}`,
+        `${baseUrl}/gradio_api/call/${endpointName}/${eventId}`,
         { method: "GET" },
         180000
       );
@@ -1145,9 +1160,21 @@ async function readGradioSseResultForEvent(endpointName, eventId) {
   throw lastError || new Error("Inference stream failed before returning results.");
 }
 
-export async function callGradioAnalyzeEndpoint(endpointName, remotePath, originalName, threshold) {
-  const eventId = await submitGradioInferenceJob(endpointName, remotePath, originalName, threshold);
-  return readGradioSseResultForEvent(endpointName, eventId);
+export async function callGradioAnalyzeEndpoint(
+  endpointName,
+  remotePath,
+  originalName,
+  threshold,
+  baseUrl = API_BASE_URL
+) {
+  const eventId = await submitGradioInferenceJob(
+    endpointName,
+    remotePath,
+    originalName,
+    threshold,
+    baseUrl
+  );
+  return readGradioSseResultForEvent(endpointName, eventId, baseUrl);
 }
 
 async function runGradioXrayAnalysis({
@@ -1158,11 +1185,12 @@ async function runGradioXrayAnalysis({
   patientName,
   threshold,
   onUploadProgress,
+  baseUrl = API_BASE_URL,
 }) {
   const startedAt = performance.now();
 
   const uploadedList = await uploadFileWithXhr(
-    `${API_BASE_URL}/gradio_api/upload`,
+    `${baseUrl}/gradio_api/upload`,
     "files",
     file,
     (pct) => {
@@ -1181,14 +1209,26 @@ async function runGradioXrayAnalysis({
 
   let payload;
   try {
-    payload = await callGradioAnalyzeEndpoint("analyze", remotePath, file.name, threshold);
+    payload = await callGradioAnalyzeEndpoint(
+      "analyze",
+      remotePath,
+      file.name,
+      threshold,
+      baseUrl
+    );
   } catch (gpuErr) {
     if (isPermanentClientError(gpuErr) || !isZeroGpuQuotaError(gpuErr)) {
       throw gpuErr;
     }
     // ZeroGPU quota exhausted (explicit or masked by Gradio) -> retry same uploaded image on CPU-only endpoint
     try {
-      payload = await callGradioAnalyzeEndpoint("analyze_cpu", remotePath, file.name, threshold);
+      payload = await callGradioAnalyzeEndpoint(
+        "analyze_cpu",
+        remotePath,
+        file.name,
+        threshold,
+        baseUrl
+      );
     } catch (cpuErr) {
       if (cpuErr?.isMaskedGradioError) {
         throw new Error(
@@ -1274,55 +1314,92 @@ export async function runXrayAnalysis({
   }
 
   const startedAt = performance.now();
-  const payload = await new Promise((resolve, reject) => {
-    const formData = new FormData();
-    formData.append("image", file);
-    formData.append("threshold", String(threshold));
-    formData.append("anatomical_region", anatomicalRegion || "Wrist (XR_WRIST)");
+  let payload;
+  try {
+    payload = await new Promise((resolve, reject) => {
+      const formData = new FormData();
+      formData.append("image", file);
+      formData.append("threshold", String(threshold));
+      formData.append("anatomical_region", anatomicalRegion || "Wrist (XR_WRIST)");
 
-    const xhr = new XMLHttpRequest();
-    xhr.open("POST", `${API_BASE_URL}/api/analyze`, true);
-    xhr.timeout = 120000;
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", `${API_BASE_URL}/api/analyze`, true);
+      xhr.timeout = 120000;
 
-    xhr.upload.onprogress = (evt) => {
-      if (evt.lengthComputable && typeof onUploadProgress === "function") {
-        onUploadProgress(Math.round((evt.loaded / evt.total) * 100));
-      }
-    };
+      xhr.upload.onprogress = (evt) => {
+        if (evt.lengthComputable && typeof onUploadProgress === "function") {
+          onUploadProgress(Math.round((evt.loaded / evt.total) * 100));
+        }
+      };
 
-    xhr.onload = () => {
-      let parsed = null;
+      xhr.onload = () => {
+        let parsed = null;
+        try {
+          parsed = JSON.parse(xhr.responseText);
+        } catch {
+          const invalidErr = new Error("AI inference service unavailable. Invalid response from server.");
+          invalidErr.isLocalConnectionFailure = !API_BASE_URL && isTemporaryBackendStatus(xhr.status);
+          reject(invalidErr);
+          return;
+        }
+
+        if (xhr.status < 200 || xhr.status >= 300) {
+          const msg =
+            parsed?.message ||
+            parsed?.error ||
+            "AI inference service unavailable. Please try again later.";
+          const statusErr = new Error(msg);
+          statusErr.httpStatus = xhr.status;
+          reject(statusErr);
+          return;
+        }
+
+        resolve(parsed);
+      };
+
+      xhr.onerror = () => {
+        const netErr = new Error(
+          !API_BASE_URL
+            ? "Local Flask server on 127.0.0.1:5000 stopped (run Start_FractureAI.bat or use https://fracture-ai-phi.vercel.app)."
+            : "AI inference service unavailable. Please try again later."
+        );
+        netErr.isLocalConnectionFailure = !API_BASE_URL;
+        reject(netErr);
+      };
+
+      xhr.ontimeout = () => {
+        reject(
+          new Error("AI inference service unavailable (request timed out). Please try again later.")
+        );
+      };
+
+      xhr.send(formData);
+    });
+  } catch (flaskErr) {
+    // If local Flask server (127.0.0.1:5000) stopped while tab was open (e.g. Antigravity closed),
+    // automatically fail over to the live cloud Hugging Face ZeroGPU backend instead of failing.
+    if (flaskErr?.isLocalConnectionFailure) {
       try {
-        parsed = JSON.parse(xhr.responseText);
-      } catch {
-        reject(new Error("AI inference service unavailable. Invalid response from server."));
-        return;
+        return await runGradioXrayAnalysis({
+          file,
+          previewUrl,
+          anatomicalRegion,
+          patientId,
+          patientName,
+          threshold,
+          onUploadProgress,
+          baseUrl: DEFAULT_HF_SPACE_URL,
+        });
+      } catch (cloudErr) {
+        throw new Error(
+          `Local Flask server (127.0.0.1:5000) is stopped and live cloud fallback failed: ${
+            cloudErr?.message || "Inference Space unreachable."
+          } Run Start_FractureAI.bat or visit https://fracture-ai-phi.vercel.app.`
+        );
       }
-
-      if (xhr.status < 200 || xhr.status >= 300) {
-        const msg =
-          parsed?.message ||
-          parsed?.error ||
-          "AI inference service unavailable. Please try again later.";
-        reject(new Error(msg));
-        return;
-      }
-
-      resolve(parsed);
-    };
-
-    xhr.onerror = () => {
-      reject(new Error("AI inference service unavailable. Please try again later."));
-    };
-
-    xhr.ontimeout = () => {
-      reject(
-        new Error("AI inference service unavailable (request timed out). Please try again later.")
-      );
-    };
-
-    xhr.send(formData);
-  });
+    }
+    throw flaskErr;
+  }
 
   payload.network_roundtrip_ms = Math.round(performance.now() - startedAt);
 

@@ -280,6 +280,7 @@ export default function XrayUpload() {
         err?.message || "AI inference service unavailable. Please try again later."
       );
       setUploadProgress(0);
+      refreshBackendHealth();
     } finally {
       submittingRef.current = false;
       setIsSubmitting(false);

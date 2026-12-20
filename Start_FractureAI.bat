@@ -12,10 +12,10 @@ echo Checking Flask server...
 curl -s http://127.0.0.1:5000/api/status >nul
 
 if errorlevel 1 (
-    echo Starting Flask backend...
-    start "FractureAI Flask Server" cmd /k "cd /d D:\FractureAI && python backend\app.py"
+    echo Starting FractureAI production WSGI backend...
+    start "FractureAI Production Server" cmd /k "cd /d D:\FractureAI && python backend\wsgi.py"
 ) else (
-    echo Flask server already running.
+    echo FractureAI server already running.
 )
 
 echo Waiting for FractureAI...
