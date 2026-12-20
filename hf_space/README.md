@@ -22,7 +22,8 @@ ZeroGPU-compatible Gradio backend for **FractureAI**, exposing real **DenseNet-1
 - **Supported YOLOv7 Classes (GRAZPEDWRI-DX)**: `boneanomaly`, `bonelesion`, `foreignbody`, `fracture`, `metal`, `periostealreaction`, `pronatorsign`, `softtissue`, `text`.
 
 ## Exposed Gradio API Endpoints
-- `analyze`: Validates uploaded X-ray (`<= 10 MB`, `PNG/JPG/JPEG/WebP/BMP`), runs YOLOv7 ONNX on CPU and DenseNet-169 + Grad-CAM via `@spaces.GPU(duration=20)`, and returns annotated radiograph, Grad-CAM overlay, and structured JSON output.
-- `status`: Reports model readiness, hardware source, Grad-CAM availability, and upload limits.
+- `analyze`: Validates uploaded X-ray (`<= 10 MB`, `PNG/JPG/JPEG/WebP/BMP`), runs YOLOv7 ONNX on CPU and DenseNet-169 + Grad-CAM via `@spaces.GPU(duration=20)` (with automatic CPU fallback if an internal GPU quota error occurs), and returns annotated radiograph, Grad-CAM overlay, and structured JSON output.
+- `analyze_cpu`: Dedicated CPU-only inference fallback without `@spaces.GPU` (lazy-loads DenseNet-169 onto CPU only when invoked) returning the exact same output schema when ZeroGPU quota is exhausted.
+- `status`: Reports model readiness, CPU fallback availability, hardware source, Grad-CAM support, and upload limits.
 
 > **Research & Decision Support Only**: AI outputs do not constitute a confirmed medical diagnosis and require qualified clinical review.

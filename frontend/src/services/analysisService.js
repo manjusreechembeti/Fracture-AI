@@ -334,48 +334,122 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
   }
 }
 
-export async function checkBackendHealth(baseUrl = API_BASE_URL) {
-  try {
-    if (isGradioBackend(baseUrl)) {
-      const postRes = await fetchWithTimeout(
-        `${baseUrl}/gradio_api/call/status`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ data: [] }),
-        },
-        12000
-      );
-      if (!postRes.ok) throw new Error(`HTTP ${postRes.status}`);
-      const { event_id: eventId } = await postRes.json();
-      if (!eventId) throw new Error("Missing Gradio status event ID");
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
-      const sseRes = await fetchWithTimeout(
-        `${baseUrl}/gradio_api/call/status/${eventId}`,
-        { method: "GET" },
-        12000
+function createHttpError(message, status, isTransient = false) {
+  const err = new Error(message);
+  err.httpStatus = status;
+  err.isTransient = isTransient;
+  return err;
+}
+
+function isTransientHealthError(err) {
+  if (!err) return false;
+  if (err.isTransient) return true;
+  if (err.httpStatus === 502 || err.httpStatus === 503) return true;
+  if (err.name === "AbortError" || err.name === "TypeError") return true;
+  const msg = String(err.message || "").toLowerCase();
+  return msg.includes("failed to fetch") || msg.includes("network") || msg.includes("timed out");
+}
+
+function isValidHealthStatus(payload) {
+  return Boolean(
+    payload &&
+      typeof payload === "object" &&
+      !Array.isArray(payload) &&
+      typeof payload.server_online === "boolean" &&
+      (payload.status === "online" || typeof payload.inference_ready === "boolean")
+  );
+}
+
+async function fetchHealthOnce(baseUrl) {
+  if (isGradioBackend(baseUrl)) {
+    const postRes = await fetchWithTimeout(
+      `${baseUrl}/gradio_api/call/status`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ data: [] }),
+      },
+      20000
+    );
+    if (!postRes.ok) {
+      throw createHttpError(
+        `Health probe returned HTTP ${postRes.status}.`,
+        postRes.status,
+        postRes.status === 502 || postRes.status === 503
       );
-      if (!sseRes.ok) throw new Error(`HTTP ${sseRes.status}`);
-      const outputs = parseGradioSse(await sseRes.text());
-      return outputs[0];
+    }
+    const { event_id: eventId } = await postRes.json();
+    if (!eventId) {
+      throw createHttpError("Missing Gradio status event ID.", 502, true);
     }
 
-    const res = await fetchWithTimeout(`${baseUrl}/api/status`, {}, 10000);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return await res.json();
-  } catch {
-    return {
-      status: "offline",
-      server_online: false,
-      inference_ready: false,
-      all_models_ready: false,
-      active_mode: "offline",
-      inference_source: "Unavailable",
-      mode_label: "Inference API Unreachable",
-      message:
-        "Backend inference server is unreachable or still starting up. Please try again shortly.",
-    };
+    const sseRes = await fetchWithTimeout(
+      `${baseUrl}/gradio_api/call/status/${eventId}`,
+      { method: "GET" },
+      20000
+    );
+    if (!sseRes.ok) {
+      throw createHttpError(
+        `Health status stream returned HTTP ${sseRes.status}.`,
+        sseRes.status,
+        sseRes.status === 502 || sseRes.status === 503
+      );
+    }
+    const outputs = parseGradioSse(await sseRes.text());
+    const statusObj = Array.isArray(outputs) ? outputs[0] : null;
+    if (!isValidHealthStatus(statusObj)) {
+      throw createHttpError("Invalid health status payload returned by inference server.", 502, true);
+    }
+    return statusObj;
   }
+
+  const res = await fetchWithTimeout(`${baseUrl}/api/status`, {}, 20000);
+  if (!res.ok) {
+    throw createHttpError(
+      `Health probe returned HTTP ${res.status}.`,
+      res.status,
+      res.status === 502 || res.status === 503
+    );
+  }
+  const statusObj = await res.json();
+  if (!isValidHealthStatus(statusObj)) {
+    throw createHttpError("Invalid health status payload returned by inference server.", 502, true);
+  }
+  return statusObj;
+}
+
+export async function checkBackendHealth(baseUrl = API_BASE_URL) {
+  let lastError = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      return await fetchHealthOnce(baseUrl);
+    } catch (err) {
+      lastError = err;
+      if (attempt === 0 && isTransientHealthError(err)) {
+        await delay(2000);
+        continue;
+      }
+      break;
+    }
+  }
+
+  const isRestarting = lastError?.httpStatus === 502 || lastError?.httpStatus === 503;
+  return {
+    status: "offline",
+    server_online: false,
+    inference_ready: false,
+    all_models_ready: false,
+    active_mode: "offline",
+    inference_source: "Unavailable",
+    mode_label: isRestarting ? "Inference Space Restarting" : "Inference API Unreachable",
+    message: isRestarting
+      ? `AI inference Space is restarting or warming up (HTTP ${lastError.httpStatus}). Please try again shortly.`
+      : "Backend inference server is unreachable or still starting up. Please try again shortly.",
+  };
 }
 
 function normalizeProbability(val) {
@@ -551,36 +625,145 @@ function uploadFileWithXhr(url, fieldName, file, onProgress) {
 
     xhr.onload = () => {
       if (xhr.status < 200 || xhr.status >= 300) {
-        let msg = "AI inference service unavailable. Please try again later.";
+        let parsedMsg = "";
         try {
           const errPayload = JSON.parse(xhr.responseText);
-          msg = errPayload?.message || errPayload?.error || errPayload?.detail || msg;
+          parsedMsg = errPayload?.message || errPayload?.error || errPayload?.detail || "";
         } catch {
-          // Keep default error message
+          // Non-JSON response (e.g., proxy HTML on 502/503)
         }
-        reject(new Error(msg));
+
+        if (xhr.status === 429) {
+          reject(
+            new Error(
+              parsedMsg ||
+                "Upload rate limit or ZeroGPU quota reached (HTTP 429). Please wait a moment and retry."
+            )
+          );
+          return;
+        }
+        if (xhr.status === 502 || xhr.status === 503) {
+          reject(
+            new Error(
+              parsedMsg ||
+                `AI inference server is restarting or temporarily unavailable during upload (HTTP ${xhr.status}). Please retry in a few seconds.`
+            )
+          );
+          return;
+        }
+        if (xhr.status === 413) {
+          reject(
+            new Error(
+              parsedMsg || "Radiograph file exceeds the server upload size limit (HTTP 413)."
+            )
+          );
+          return;
+        }
+        if (xhr.status >= 400 && xhr.status < 500) {
+          reject(
+            new Error(
+              parsedMsg || `Radiograph upload was rejected by the server (HTTP ${xhr.status}).`
+            )
+          );
+          return;
+        }
+
+        reject(
+          new Error(
+            parsedMsg || `Radiograph upload failed with server error (HTTP ${xhr.status}).`
+          )
+        );
         return;
       }
 
       try {
         resolve(JSON.parse(xhr.responseText));
       } catch {
-        reject(new Error("AI inference service unavailable. Invalid response from server."));
+        reject(new Error("Upload succeeded, but the server returned an invalid JSON response."));
       }
     };
 
     xhr.onerror = () => {
-      reject(new Error("AI inference service unavailable. Please try again later."));
+      reject(
+        new Error(
+          "Network error prevented radiograph upload. Check your connection or retry if the inference Space is restarting."
+        )
+      );
     };
 
     xhr.ontimeout = () => {
       reject(
-        new Error("AI inference service unavailable (request timed out). Please try again later.")
+        new Error("Radiograph upload timed out after 120 seconds. Please check your connection and try again.")
       );
     };
 
     xhr.send(formData);
   });
+}
+
+function isZeroGpuQuotaError(err) {
+  const msg = String(err?.message || "").toLowerCase();
+  return (
+    msg.includes("quota") ||
+    msg.includes("exceeded") ||
+    msg.includes("zerogpu") ||
+    msg.includes("429") ||
+    msg.includes("gpu") ||
+    msg.includes("rate limit")
+  );
+}
+
+async function callGradioAnalyzeEndpoint(endpointName, remotePath, originalName, threshold) {
+  const callRes = await fetchWithTimeout(
+    `${API_BASE_URL}/gradio_api/call/${endpointName}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        data: [
+          {
+            path: remotePath,
+            orig_name: originalName,
+            meta: { _type: "gradio.FileData" },
+          },
+          threshold,
+        ],
+      }),
+    },
+    30000
+  );
+
+  if (callRes.status === 429) {
+    throw new Error("ZeroGPU quota exceeded (HTTP 429).");
+  }
+  if (!callRes.ok) {
+    throw new Error(`Inference endpoint rejected request (HTTP ${callRes.status}).`);
+  }
+
+  const { event_id: eventId } = await callRes.json();
+  if (!eventId) {
+    throw new Error("Inference server did not return an event ID.");
+  }
+
+  const sseRes = await fetchWithTimeout(
+    `${API_BASE_URL}/gradio_api/call/${endpointName}/${eventId}`,
+    { method: "GET" },
+    180000
+  );
+
+  if (sseRes.status === 429) {
+    throw new Error("ZeroGPU quota exceeded (HTTP 429).");
+  }
+  if (!sseRes.ok) {
+    throw new Error(`Inference response stream failed (HTTP ${sseRes.status}).`);
+  }
+
+  const outputs = parseGradioSse(await sseRes.text());
+  const payload = Array.isArray(outputs) ? outputs[2] : null;
+  if (!payload || typeof payload !== "object") {
+    throw new Error("Inference endpoint returned an incomplete result payload.");
+  }
+  return payload;
 }
 
 async function runGradioXrayAnalysis({
@@ -612,51 +795,18 @@ async function runGradioXrayAnalysis({
 
   if (typeof onUploadProgress === "function") onUploadProgress(95);
 
-  const callRes = await fetchWithTimeout(
-    `${API_BASE_URL}/gradio_api/call/analyze`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        data: [
-          {
-            path: remotePath,
-            orig_name: file.name,
-            meta: { _type: "gradio.FileData" },
-          },
-          threshold,
-        ],
-      }),
-    },
-    30000
-  );
-
-  if (!callRes.ok) {
-    throw new Error(`ZeroGPU endpoint rejected inference request (HTTP ${callRes.status}).`);
-  }
-
-  const { event_id: eventId } = await callRes.json();
-  if (!eventId) {
-    throw new Error("ZeroGPU Space did not return an inference event ID.");
+  let payload;
+  try {
+    payload = await callGradioAnalyzeEndpoint("analyze", remotePath, file.name, threshold);
+  } catch (gpuErr) {
+    if (!isZeroGpuQuotaError(gpuErr)) {
+      throw gpuErr;
+    }
+    // ZeroGPU quota exhausted -> retry same uploaded image on CPU-only endpoint (no @spaces.GPU)
+    payload = await callGradioAnalyzeEndpoint("analyze_cpu", remotePath, file.name, threshold);
   }
 
   if (typeof onUploadProgress === "function") onUploadProgress(100);
-
-  const sseRes = await fetchWithTimeout(
-    `${API_BASE_URL}/gradio_api/call/analyze/${eventId}`,
-    { method: "GET" },
-    120000
-  );
-
-  if (!sseRes.ok) {
-    throw new Error(`ZeroGPU inference stream failed (HTTP ${sseRes.status}).`);
-  }
-
-  const outputs = parseGradioSse(await sseRes.text());
-  const payload = Array.isArray(outputs) ? outputs[2] : null;
-  if (!payload || typeof payload !== "object") {
-    throw new Error("ZeroGPU inference returned an incomplete result payload.");
-  }
 
   payload.network_roundtrip_ms = Math.round(performance.now() - startedAt);
 

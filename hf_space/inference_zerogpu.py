@@ -79,9 +79,14 @@ NON_PATHOLOGICAL_CLASSES = {"text", "metal"}
 _densenet_device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 _init_lock = threading.Lock()
+_cpu_init_lock = threading.Lock()
 _densenet_model = None
 _densenet_loaded = False
 _densenet_error = ""
+
+_densenet_cpu_model = None
+_densenet_cpu_loaded = False
+_densenet_cpu_error = ""
 
 _yolo_session = None
 _yolo_loaded = False
@@ -198,6 +203,29 @@ def download_and_verify_model(
         return False, f"Failed to download {label}: {exc}"
 
 
+def _load_densenet_checkpoint(target_device: torch.device) -> nn.Module:
+    """Construct DenseNet-169, strictly load verified weights, and move to target_device."""
+    model = models.densenet169(weights=None)
+    model.classifier = nn.Linear(model.classifier.in_features, 2)
+    checkpoint = torch.load(DENSENET_PATH, map_location="cpu")
+    if isinstance(checkpoint, dict):
+        state_dict = (
+            checkpoint.get("model_state_dict")
+            or checkpoint.get("state_dict")
+            or checkpoint.get("model")
+            or checkpoint
+        )
+    else:
+        state_dict = checkpoint
+
+    clean_dict = {k.replace("module.", ""): v for k, v in state_dict.items()}
+    model.load_state_dict(clean_dict, strict=True)
+    del checkpoint, state_dict, clean_dict
+    model.to(target_device)
+    model.eval()
+    return model
+
+
 def init_densenet() -> bool:
     """Download, verify SHA-256, strictly load, and place DenseNet-169 on module CUDA/CPU device."""
     global _densenet_model, _densenet_loaded, _densenet_error
@@ -216,24 +244,7 @@ def init_densenet() -> bool:
         return False
 
     try:
-        model = models.densenet169(weights=None)
-        model.classifier = nn.Linear(model.classifier.in_features, 2)
-        checkpoint = torch.load(DENSENET_PATH, map_location="cpu")
-        if isinstance(checkpoint, dict):
-            state_dict = (
-                checkpoint.get("model_state_dict")
-                or checkpoint.get("state_dict")
-                or checkpoint.get("model")
-                or checkpoint
-            )
-        else:
-            state_dict = checkpoint
-
-        clean_dict = {k.replace("module.", ""): v for k, v in state_dict.items()}
-        model.load_state_dict(clean_dict, strict=True)
-        model.to(_densenet_device)
-        model.eval()
-
+        model = _load_densenet_checkpoint(_densenet_device)
         _densenet_model = model
         _densenet_loaded = True
         _densenet_error = ""
@@ -245,6 +256,52 @@ def init_densenet() -> bool:
         _densenet_error = f"Failed to load DenseNet-169 checkpoint: {exc}"
         print(f"[DenseNet-169 Error]: {exc}")
         return False
+
+
+def init_densenet_cpu() -> bool:
+    """
+    Lazy-load verified DenseNet-169 onto CPU only when CPU fallback is invoked.
+    Reuses the startup model with zero duplicate memory if already placed on CPU.
+    """
+    global _densenet_cpu_model, _densenet_cpu_loaded, _densenet_cpu_error
+
+    if _densenet_loaded and _densenet_model is not None and _densenet_device.type == "cpu":
+        _densenet_cpu_model = _densenet_model
+        _densenet_cpu_loaded = True
+        _densenet_cpu_error = ""
+        return True
+
+    if _densenet_cpu_loaded and _densenet_cpu_model is not None:
+        return True
+
+    with _cpu_init_lock:
+        if _densenet_cpu_loaded and _densenet_cpu_model is not None:
+            return True
+
+        ok, err = download_and_verify_model(
+            DENSENET_PATH,
+            DENSENET_MODEL_URL,
+            DENSENET_SHA256,
+            "DenseNet-169 checkpoint",
+        )
+        if not ok:
+            _densenet_cpu_error = err
+            return False
+
+        try:
+            cpu_device = torch.device("cpu")
+            model = _load_densenet_checkpoint(cpu_device)
+            _densenet_cpu_model = model
+            _densenet_cpu_loaded = True
+            _densenet_cpu_error = ""
+            print("[DenseNet-169 CPU Fallback] Lazy-loaded strict=True onto cpu")
+            return True
+        except Exception as exc:
+            _densenet_cpu_model = None
+            _densenet_cpu_loaded = False
+            _densenet_cpu_error = f"Failed to load CPU DenseNet-169 fallback: {exc}"
+            print(f"[DenseNet-169 CPU Fallback Error]: {exc}")
+            return False
 
 
 def init_yolov7() -> bool:
@@ -328,6 +385,7 @@ def get_model_status() -> Dict[str, Any]:
         "inference_source": " + ".join(source_parts) if source_parts else "Unavailable",
         "onnxruntime_installed": ort_ok,
         "gradcam_supported": _densenet_loaded,
+        "cpu_fallback_supported": bool(d_exists or _densenet_loaded),
         "supported_classes": list(YOLOV7_CLASS_NAMES.values()),
         "upload_limit_mb": MAX_UPLOAD_MB,
         "densenet": {
@@ -339,6 +397,13 @@ def get_model_status() -> Dict[str, Any]:
             "sha256": DENSENET_SHA256,
             "size_mb": round(DENSENET_PATH.stat().st_size / (1024 * 1024), 2) if d_exists else 0,
             "error": _densenet_error or None,
+        },
+        "densenet_cpu_fallback": {
+            "supported": bool(d_exists or _densenet_loaded),
+            "loaded": bool(_densenet_cpu_loaded or (_densenet_loaded and _densenet_device.type == "cpu")),
+            "reuses_primary_model": bool(_densenet_device.type == "cpu"),
+            "device": "cpu",
+            "error": _densenet_cpu_error or None,
         },
         "yolov7_onnx": {
             "path": str(YOLOV7_ONNX_PATH.name),
@@ -456,6 +521,46 @@ def generate_densenet_gradcam(
         }
 
 
+def _execute_densenet_and_gradcam(
+    model: nn.Module,
+    rgb_img: Image.Image,
+    force_cpu: bool = False,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Shared DenseNet-169 classification + Grad-CAM execution on CUDA or CPU."""
+    t_start = time.time()
+    model_device = torch.device("cpu") if force_cpu else next(model.parameters()).device
+    tensor = densenet_transform(rgb_img).unsqueeze(0).to(model_device)
+
+    with torch.no_grad():
+        logits = model(tensor)
+        probs = torch.softmax(logits, dim=1).cpu().numpy()[0]
+
+    prob_normal = float(probs[0])
+    prob_abnormal = float(probs[1])
+    is_abnormal = bool(prob_abnormal >= 0.5)
+    target_idx = 1 if is_abnormal else 0
+
+    gradcam_res = generate_densenet_gradcam(model, tensor, rgb_img, target_idx)
+
+    densenet_res = {
+        "available": True,
+        "model_name": "DenseNet-169 (Stanford MURA)",
+        "prediction": "ABNORMAL" if is_abnormal else "NORMAL",
+        "is_abnormal": is_abnormal,
+        "abnormality_probability": round(prob_abnormal, 4),
+        "normal_probability": round(prob_normal, 4),
+        "confidence": round(max(prob_normal, prob_abnormal) * 100, 2),
+        "clinical_role": "Abnormality Triage (MURA Trained)",
+        "latency_ms": round((time.time() - t_start) * 1000, 2),
+        "device_used": (
+            "cuda"
+            if (not force_cpu and torch.cuda.is_available() and model_device.type == "cuda")
+            else "cpu"
+        ),
+    }
+    return densenet_res, gradcam_res
+
+
 def run_densenet_and_gradcam(rgb_img: Image.Image) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """Run DenseNet-169 classification + Grad-CAM on the model's startup-assigned device."""
     if not _densenet_loaded or _densenet_model is None:
@@ -470,35 +575,24 @@ def run_densenet_and_gradcam(rgb_img: Image.Image) -> Tuple[Dict[str, Any], Dict
                 "error": "Grad-CAM unavailable because DenseNet-169 checkpoint is not loaded.",
             },
         )
+    return _execute_densenet_and_gradcam(_densenet_model, rgb_img, force_cpu=False)
 
-    t_start = time.time()
-    model_device = next(_densenet_model.parameters()).device
-    tensor = densenet_transform(rgb_img).unsqueeze(0).to(model_device)
 
-    with torch.no_grad():
-        logits = _densenet_model(tensor)
-        probs = torch.softmax(logits, dim=1).cpu().numpy()[0]
-
-    prob_normal = float(probs[0])
-    prob_abnormal = float(probs[1])
-    is_abnormal = bool(prob_abnormal >= 0.5)
-    target_idx = 1 if is_abnormal else 0
-
-    gradcam_res = generate_densenet_gradcam(_densenet_model, tensor, rgb_img, target_idx)
-
-    densenet_res = {
-        "available": True,
-        "model_name": "DenseNet-169 (Stanford MURA)",
-        "prediction": "ABNORMAL" if is_abnormal else "NORMAL",
-        "is_abnormal": is_abnormal,
-        "abnormality_probability": round(prob_abnormal, 4),
-        "normal_probability": round(prob_normal, 4),
-        "confidence": round(max(prob_normal, prob_abnormal) * 100, 2),
-        "clinical_role": "Abnormality Triage (MURA Trained)",
-        "latency_ms": round((time.time() - t_start) * 1000, 2),
-        "device_used": "cuda" if torch.cuda.is_available() and model_device.type == "cuda" else "cpu",
-    }
-    return densenet_res, gradcam_res
+def run_densenet_cpu_fallback(rgb_img: Image.Image) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Run DenseNet-169 classification + Grad-CAM purely on CPU without @spaces.GPU."""
+    if not init_densenet_cpu() or _densenet_cpu_model is None:
+        return (
+            {
+                "available": False,
+                "model_name": "DenseNet-169 (Stanford MURA)",
+                "error": _densenet_cpu_error or "CPU DenseNet-169 fallback checkpoint is unavailable.",
+            },
+            {
+                "available": False,
+                "error": "Grad-CAM unavailable because CPU DenseNet-169 fallback failed to load.",
+            },
+        )
+    return _execute_densenet_and_gradcam(_densenet_cpu_model, rgb_img, force_cpu=True)
 
 
 def letterbox(im: np.ndarray, new_shape=(640, 640), color=(114, 114, 114)):
