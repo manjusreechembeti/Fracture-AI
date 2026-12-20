@@ -2,7 +2,7 @@ import React, { useState, useEffect } from "react";
 import { Link } from "react-router-dom";
 import { FileText, Download, Eye, UploadCloud } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
-import { getStoredAnalyses, getPatientReports } from "../services/analysisService";
+import { getStoredAnalysesAsync, getPatientReportsAsync } from "../services/analysisService";
 import { generateAnalysisPdfReport } from "../services/pdfReportService";
 import { AnimatedSectionHeading } from "../components/ReactBitsText";
 import { PulseButton, StatusBadge } from "../components/UiverseComponents";
@@ -25,10 +25,16 @@ export default function Reports() {
   const [downloadingId, setDownloadingId] = useState(null);
 
   useEffect(() => {
-    const list = isPatient
-      ? getPatientReports(user?.patientId || "PT-8821")
-      : getStoredAnalyses();
-    setAllAnalyses(list);
+    let cancelled = false;
+    const loader = isPatient
+      ? getPatientReportsAsync(user?.patientId || "PT-8821")
+      : getStoredAnalysesAsync();
+    loader.then((list) => {
+      if (!cancelled) setAllAnalyses(list);
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [isPatient, user]);
 
   const filteredReports = allAnalyses

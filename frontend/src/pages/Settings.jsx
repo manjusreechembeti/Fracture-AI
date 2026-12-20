@@ -1,7 +1,11 @@
 import React, { useState, useEffect } from "react";
 import { Cpu, Sun, Moon, Database, RefreshCw, CheckCircle2, AlertCircle } from "lucide-react";
 import { useTheme } from "../context/ThemeContext";
-import { checkBackendHealth, INITIAL_RESEARCH_ANALYSES } from "../services/analysisService";
+import {
+  checkBackendHealth,
+  resetAnalysesStorageAsync,
+  clearAnalysesStorageAsync,
+} from "../services/analysisService";
 import { AnimatedSectionHeading } from "../components/ReactBitsText";
 import { PulseButton, UiverseThemeToggle, Toast } from "../components/UiverseComponents";
 
@@ -22,22 +26,38 @@ export default function Settings() {
     testBackend();
   }, []);
 
-  const handleResetDemoData = () => {
-    localStorage.setItem("fracture_ai_analyses", JSON.stringify(INITIAL_RESEARCH_ANALYSES));
-    setToastMessage({
-      title: "Sample Studies Restored",
-      message: "Seeded Stanford MURA reference studies into browser storage.",
-      type: "success",
-    });
+  const handleResetDemoData = async () => {
+    try {
+      await resetAnalysesStorageAsync();
+      setToastMessage({
+        title: "Sample Studies Restored",
+        message: "Seeded Stanford MURA reference studies into IndexedDB storage.",
+        type: "success",
+      });
+    } catch (err) {
+      setToastMessage({
+        title: "Restore Failed",
+        message: err?.message || "Could not restore reference studies in browser storage.",
+        type: "error",
+      });
+    }
   };
 
-  const handleClearAllData = () => {
-    localStorage.removeItem("fracture_ai_analyses");
-    setToastMessage({
-      title: "Local Cache Cleared",
-      message: "Removed stored analysis history from browser localStorage.",
-      type: "warning",
-    });
+  const handleClearAllData = async () => {
+    try {
+      await clearAnalysesStorageAsync();
+      setToastMessage({
+        title: "Local Cache Cleared",
+        message: "Removed stored analysis history from IndexedDB and browser storage.",
+        type: "warning",
+      });
+    } catch (err) {
+      setToastMessage({
+        title: "Clear Failed",
+        message: err?.message || "Could not clear IndexedDB study storage.",
+        type: "error",
+      });
+    }
   };
 
   const densenet = backendHealth?.densenet;

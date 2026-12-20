@@ -179,15 +179,47 @@ export function DropdownMenu({ trigger, children, align = "right" }) {
         setOpen(false);
       }
     };
+    const handleKeyDown = (e) => {
+      if (e.key === "Escape") {
+        setOpen(false);
+      }
+    };
     document.addEventListener("mousedown", handleOutside);
-    return () => document.removeEventListener("mousedown", handleOutside);
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handleOutside);
+      window.removeEventListener("keydown", handleKeyDown);
+    };
   }, []);
+
+  const toggleOpen = () => setOpen((o) => !o);
+
+  const enhancedTrigger = React.isValidElement(trigger) ? (
+    React.cloneElement(trigger, {
+      "aria-expanded": open,
+      "aria-haspopup": "menu",
+      onClick: (e) => {
+        trigger.props?.onClick?.(e);
+        toggleOpen();
+      },
+    })
+  ) : (
+    <button
+      type="button"
+      onClick={toggleOpen}
+      aria-expanded={open}
+      aria-haspopup="menu"
+    >
+      {trigger}
+    </button>
+  );
 
   return (
     <div className="relative" ref={menuRef}>
-      <div onClick={() => setOpen((o) => !o)}>{trigger}</div>
+      {enhancedTrigger}
       {open && (
         <div
+          role="menu"
           onClick={() => setOpen(false)}
           className={`absolute ${
             align === "left" ? "left-0" : "right-0"

@@ -101,6 +101,7 @@ export function AuthProvider({ children }) {
       registeredList = [];
     }
 
+    let isDemoMatched = false;
     let matched = registeredList.find(
       (u) =>
         (u.email.toLowerCase() === cleanId || (u.username && u.username.toLowerCase() === cleanId)) &&
@@ -113,14 +114,14 @@ export function AuthProvider({ children }) {
           (a.email.toLowerCase() === cleanId || a.username.toLowerCase() === cleanId) &&
           a.password === cleanPw
       );
+      isDemoMatched = Boolean(matched);
     }
 
     if (matched) {
-      const activeRole = VALID_ROLES.includes(selectedRole)
-        ? selectedRole
-        : VALID_ROLES.includes(matched.role)
-        ? matched.role
-        : "Doctor";
+      // Registered accounts are strictly locked to their registered role; demo accounts preserve demo switching
+      const registeredRole = VALID_ROLES.includes(matched.role) ? matched.role : "Patient";
+      const activeRole =
+        isDemoMatched && VALID_ROLES.includes(selectedRole) ? selectedRole : registeredRole;
 
       const userData = {
         ...matched,
@@ -150,7 +151,9 @@ export function AuthProvider({ children }) {
         if (res.ok) {
           const data = await res.json();
           if (data?.user) {
-            const activeRole = VALID_ROLES.includes(selectedRole) ? selectedRole : "Researcher";
+            const activeRole = VALID_ROLES.includes(data.user.role)
+              ? data.user.role
+              : "Researcher";
             const userData = {
               ...data.user,
               role: activeRole,

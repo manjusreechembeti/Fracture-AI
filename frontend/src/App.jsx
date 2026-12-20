@@ -1,35 +1,47 @@
-import React from "react";
+import React, { Suspense, lazy } from "react";
 import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
+import { Activity } from "lucide-react";
 import { AuthProvider, useAuth, getDashboardRouteForRole } from "./context/AuthContext";
 import { ThemeProvider } from "./context/ThemeContext";
 import ProtectedRoute from "./components/ProtectedRoute";
 import DashboardLayout from "./components/layout/DashboardLayout";
 import ScrollToTop from "./components/ScrollToTop";
 
-// Public Pages
-import LandingPage from "./pages/LandingPage";
-import Login from "./pages/Login";
-import Register from "./pages/Register";
-import ForgotPassword from "./pages/ForgotPassword";
+// Route-level code splitting for faster mobile & initial load
+const LandingPage = lazy(() => import("./pages/LandingPage"));
+const Login = lazy(() => import("./pages/Login"));
+const Register = lazy(() => import("./pages/Register"));
+const ForgotPassword = lazy(() => import("./pages/ForgotPassword"));
 
-// Authenticated Role Dashboards & Workflows
-import DoctorDashboard from "./pages/DoctorDashboard";
-import PatientDashboard from "./pages/PatientDashboard";
-import ResearcherDashboard from "./pages/ResearcherDashboard";
-import XrayUpload from "./pages/XrayUpload";
-import AnalysisProgress from "./pages/AnalysisProgress";
-import Results from "./pages/Results";
-import Analytics from "./pages/Analytics";
-import Reports from "./pages/Reports";
-import DoctorReview from "./pages/DoctorReview";
-import XrayComparison from "./pages/XrayComparison";
-import Profile from "./pages/Profile";
-import Settings from "./pages/Settings";
+const DoctorDashboard = lazy(() => import("./pages/DoctorDashboard"));
+const PatientDashboard = lazy(() => import("./pages/PatientDashboard"));
+const ResearcherDashboard = lazy(() => import("./pages/ResearcherDashboard"));
+const XrayUpload = lazy(() => import("./pages/XrayUpload"));
+const AnalysisProgress = lazy(() => import("./pages/AnalysisProgress"));
+const Results = lazy(() => import("./pages/Results"));
+const Analytics = lazy(() => import("./pages/Analytics"));
+const Reports = lazy(() => import("./pages/Reports"));
+const DoctorReview = lazy(() => import("./pages/DoctorReview"));
+const XrayComparison = lazy(() => import("./pages/XrayComparison"));
+const Profile = lazy(() => import("./pages/Profile"));
+const Settings = lazy(() => import("./pages/Settings"));
 
-// Research & Reference Pages
-import DatasetExplorer from "./pages/DatasetExplorer";
-import Methodology from "./pages/Methodology";
-import About from "./pages/About";
+const DatasetExplorer = lazy(() => import("./pages/DatasetExplorer"));
+const Methodology = lazy(() => import("./pages/Methodology"));
+const About = lazy(() => import("./pages/About"));
+
+function RouteLoadingFallback() {
+  return (
+    <div className="min-h-[55vh] flex flex-col items-center justify-center p-6 text-center">
+      <div className="w-11 h-11 rounded-2xl bg-[#178582]/14 border border-[#BFA181]/40 flex items-center justify-center text-[#178582] mb-3">
+        <Activity className="w-5 h-5 animate-pulse" />
+      </div>
+      <p className="text-xs font-mono text-[var(--text-secondary)]">
+        Loading FractureAI workspace...
+      </p>
+    </div>
+  );
+}
 
 function DashboardRedirect() {
   const { isAuthenticated, user } = useAuth();
@@ -37,17 +49,20 @@ function DashboardRedirect() {
   return <Navigate to={getDashboardRouteForRole(user.role)} replace />;
 }
 
-function ProtectedShell({ children }) {
+function ProtectedShell({ children, allowedRoles }) {
   return (
-    <ProtectedRoute>
-      <DashboardLayout>{children}</DashboardLayout>
+    <ProtectedRoute allowedRoles={allowedRoles}>
+      <DashboardLayout>
+        <Suspense fallback={<RouteLoadingFallback />}>{children}</Suspense>
+      </DashboardLayout>
     </ProtectedRoute>
   );
 }
 
 function AppRoutes() {
   return (
-    <Routes>
+    <Suspense fallback={<RouteLoadingFallback />}>
+      <Routes>
       {/* Public Landing Page */}
       <Route path="/" element={<LandingPage />} />
 
@@ -60,7 +75,7 @@ function AppRoutes() {
       <Route
         path="/doctor/dashboard"
         element={
-          <ProtectedShell>
+          <ProtectedShell allowedRoles={["Doctor"]}>
             <DoctorDashboard />
           </ProtectedShell>
         }
@@ -68,7 +83,7 @@ function AppRoutes() {
       <Route
         path="/patient/dashboard"
         element={
-          <ProtectedShell>
+          <ProtectedShell allowedRoles={["Patient"]}>
             <PatientDashboard />
           </ProtectedShell>
         }
@@ -76,7 +91,7 @@ function AppRoutes() {
       <Route
         path="/researcher/dashboard"
         element={
-          <ProtectedShell>
+          <ProtectedShell allowedRoles={["Researcher"]}>
             <ResearcherDashboard />
           </ProtectedShell>
         }
@@ -114,7 +129,7 @@ function AppRoutes() {
       <Route
         path="/analytics"
         element={
-          <ProtectedShell>
+          <ProtectedShell allowedRoles={["Doctor", "Researcher"]}>
             <Analytics />
           </ProtectedShell>
         }
@@ -123,7 +138,7 @@ function AppRoutes() {
       <Route
         path="/reports"
         element={
-          <ProtectedShell>
+          <ProtectedShell allowedRoles={["Doctor", "Patient", "Researcher"]}>
             <Reports />
           </ProtectedShell>
         }
@@ -131,7 +146,7 @@ function AppRoutes() {
       <Route
         path="/doctor/review"
         element={
-          <ProtectedShell>
+          <ProtectedShell allowedRoles={["Doctor"]}>
             <DoctorReview />
           </ProtectedShell>
         }
@@ -139,7 +154,7 @@ function AppRoutes() {
       <Route
         path="/compare"
         element={
-          <ProtectedShell>
+          <ProtectedShell allowedRoles={["Doctor", "Patient", "Researcher"]}>
             <XrayComparison />
           </ProtectedShell>
         }
@@ -165,7 +180,7 @@ function AppRoutes() {
       <Route
         path="/dataset"
         element={
-          <ProtectedShell>
+          <ProtectedShell allowedRoles={["Doctor", "Researcher"]}>
             <DatasetExplorer />
           </ProtectedShell>
         }
@@ -173,7 +188,7 @@ function AppRoutes() {
       <Route
         path="/methodology"
         element={
-          <ProtectedShell>
+          <ProtectedShell allowedRoles={["Doctor", "Researcher"]}>
             <Methodology />
           </ProtectedShell>
         }
@@ -190,6 +205,7 @@ function AppRoutes() {
       {/* Fallback */}
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>
+    </Suspense>
   );
 }
 

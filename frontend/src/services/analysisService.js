@@ -5,7 +5,18 @@
  * Never fabricates AI classifications, confidence scores, bounding boxes, or Grad-CAM maps.
  */
 
-const STORAGE_KEY_ANALYSES = "fracture_ai_analyses";
+import {
+  initAnalysisStorage,
+  getAllAnalysesAsync,
+  getAnalysisByIdAsync as fetchAnalysisByIdFromIdb,
+  saveAnalysisAsync as persistAnalysisToIdb,
+  deleteAnalysisAsync as removeAnalysisFromIdb,
+  resetAnalysesStorageAsync as resetIdbStorage,
+  clearAnalysesStorageAsync as clearIdbStorage,
+  getStoredAnalysesSync,
+  getAnalysisByIdSync,
+} from "./analysisStorage";
+
 const DEFAULT_HF_SPACE_URL = "https://24fe1a4439-fractureai-backend.hf.space";
 const ENV_API_BASE = (import.meta.env.VITE_API_BASE_URL || "").trim().replace(/\/+$/, "");
 const ENV_BACKEND_TYPE = (import.meta.env.VITE_BACKEND_TYPE || "").trim().toLowerCase();
@@ -235,38 +246,51 @@ export const INITIAL_RESEARCH_ANALYSES = [
 ];
 
 export function getStoredAnalyses() {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY_ANALYSES);
-    if (!raw) {
-      localStorage.setItem(STORAGE_KEY_ANALYSES, JSON.stringify(INITIAL_RESEARCH_ANALYSES));
-      return INITIAL_RESEARCH_ANALYSES;
-    }
-    return JSON.parse(raw);
-  } catch (err) {
-    console.warn("Storage read error, using initial reference studies:", err);
-    return INITIAL_RESEARCH_ANALYSES;
-  }
+  initAnalysisStorage(INITIAL_RESEARCH_ANALYSES).catch(() => {});
+  return getStoredAnalysesSync(INITIAL_RESEARCH_ANALYSES);
+}
+
+export async function getStoredAnalysesAsync() {
+  return getAllAnalysesAsync(INITIAL_RESEARCH_ANALYSES);
+}
+
+export async function saveAnalysisAsync(analysisRecord) {
+  return persistAnalysisToIdb(analysisRecord, INITIAL_RESEARCH_ANALYSES);
 }
 
 export function saveAnalysis(analysisRecord) {
-  const current = getStoredAnalyses();
-  const index = current.findIndex((a) => a.id === analysisRecord.id);
-  const updated =
-    index >= 0
-      ? current.map((a, idx) => (idx === index ? { ...a, ...analysisRecord } : a))
-      : [analysisRecord, ...current];
-
-  try {
-    localStorage.setItem(STORAGE_KEY_ANALYSES, JSON.stringify(updated));
-  } catch (e) {
-    console.warn("Could not save analysis to localStorage:", e);
-  }
+  saveAnalysisAsync(analysisRecord).catch((e) => {
+    console.warn("Could not save analysis to IndexedDB:", e);
+  });
   return analysisRecord;
 }
 
 export function getAnalysisById(id) {
-  const all = getStoredAnalyses();
-  return all.find((a) => a.id === id) || null;
+  initAnalysisStorage(INITIAL_RESEARCH_ANALYSES).catch(() => {});
+  return getAnalysisByIdSync(id, INITIAL_RESEARCH_ANALYSES);
+}
+
+export async function getAnalysisByIdAsync(id) {
+  return fetchAnalysisByIdFromIdb(id, INITIAL_RESEARCH_ANALYSES);
+}
+
+export async function updateDoctorReviewAsync(
+  analysisId,
+  { reviewStatus, doctorNotes, reviewerName }
+) {
+  const record = await getAnalysisByIdAsync(analysisId);
+  if (!record) return null;
+
+  const updated = {
+    ...record,
+    reviewStatus: reviewStatus || record.reviewStatus,
+    doctorNotes: doctorNotes !== undefined ? doctorNotes : record.doctorNotes,
+    reviewerName: reviewerName || record.reviewerName,
+    reviewedAt: new Date().toISOString(),
+  };
+
+  await saveAnalysisAsync(updated);
+  return updated;
 }
 
 export function updateDoctorReview(analysisId, { reviewStatus, doctorNotes, reviewerName }) {
@@ -292,36 +316,163 @@ export function getPatientReports(patientId) {
   return all.filter((a) => (a.patientId || "").toLowerCase() === clean);
 }
 
-function parseGradioSse(sseText) {
+export async function getPatientReportsAsync(patientId) {
+  const all = await getStoredAnalysesAsync();
+  if (!patientId) return [];
+  const clean = patientId.trim().toLowerCase();
+  return all.filter((a) => (a.patientId || "").toLowerCase() === clean);
+}
+
+export function canUserAccessStudy(user, study) {
+  if (!user || !study) return false;
+  if (user.role !== "Patient") return true;
+  const userPid = String(user.patientId || "PT-8821").trim().toLowerCase();
+  const studyPid = String(study.patientId || "").trim().toLowerCase();
+  return Boolean(userPid && studyPid && userPid === studyPid);
+}
+
+export async function deleteAnalysisAsync(id) {
+  return removeAnalysisFromIdb(id, INITIAL_RESEARCH_ANALYSES);
+}
+
+export async function resetAnalysesStorageAsync() {
+  return resetIdbStorage(INITIAL_RESEARCH_ANALYSES);
+}
+
+export async function clearAnalysesStorageAsync() {
+  return clearIdbStorage();
+}
+
+const ALLOWED_IMAGE_EXTENSIONS = new Set(["png", "jpg", "jpeg", "webp", "bmp"]);
+const ALLOWED_IMAGE_MIME_TYPES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/jpg",
+  "image/webp",
+  "image/bmp",
+]);
+const HEIC_MIME_TYPES = new Set([
+  "image/heic",
+  "image/heif",
+  "image/heic-sequence",
+  "image/heif-sequence",
+]);
+const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+
+function sanitizeUserErrorMessage(rawMessage, fallbackMessage) {
+  const fallback = fallbackMessage || "AI inference request could not be completed.";
+  if (typeof rawMessage !== "string") return fallback;
+  let cleaned = rawMessage
+    .replace(/hf_[A-Za-z0-9]{10,}/g, "[redacted]")
+    .replace(/(?:\/tmp\/gradio\/[^\s"']+|[A-Za-z]:\\[^\s"']+)/g, "")
+    .trim();
+
+  if (
+    !cleaned ||
+    cleaned === "null" ||
+    cleaned === "undefined" ||
+    cleaned.startsWith("{") ||
+    cleaned.includes("Traceback (most recent call last)")
+  ) {
+    return fallback;
+  }
+
+  return cleaned.split(/\r?\n/)[0].slice(0, 260);
+}
+
+export function parseGradioSse(sseText) {
+  if (typeof sseText !== "string" || !sseText.trim()) {
+    const err = new Error("Inference server closed the response stream without returning data.");
+    err.isIncompleteSse = true;
+    throw err;
+  }
+
   let lastEvent = null;
-  let lastData = null;
+  let lastDataLines = [];
+  let completedData = null;
+  let errorData = null;
+
+  const flushFrame = () => {
+    const payloadStr = lastDataLines.join("\n").trim();
+    if (lastEvent === "complete") {
+      completedData = payloadStr;
+    } else if (lastEvent === "error") {
+      errorData = payloadStr;
+    }
+    lastEvent = null;
+    lastDataLines = [];
+  };
 
   for (const rawLine of sseText.split(/\r?\n/)) {
     if (rawLine.startsWith("event:")) {
       lastEvent = rawLine.slice(6).trim();
     } else if (rawLine.startsWith("data:")) {
-      lastData = rawLine.slice(5).trim();
-    }
-  }
-
-  if (lastEvent === "error") {
-    let errMsg = "AI inference service returned an error.";
-    if (lastData) {
-      try {
-        const parsedErr = JSON.parse(lastData);
-        errMsg = parsedErr?.message || parsedErr?.error || lastData;
-      } catch {
-        errMsg = lastData;
+      lastDataLines.push(rawLine.slice(5).trim());
+    } else if (rawLine.trim() === "") {
+      if (lastEvent !== null || lastDataLines.length > 0) {
+        flushFrame();
       }
     }
-    throw new Error(errMsg);
+  }
+  if (lastEvent !== null || lastDataLines.length > 0) {
+    flushFrame();
   }
 
-  if (lastEvent !== "complete" || !lastData) {
-    throw new Error("Unexpected response stream from Gradio inference endpoint.");
+  if (errorData !== null || lastEvent === "error") {
+    let extracted = "";
+    let isMasked = false;
+    const rawErrText = errorData ?? "";
+
+    if (!rawErrText || rawErrText === "null") {
+      isMasked = true;
+    } else {
+      try {
+        const parsedErr = JSON.parse(rawErrText);
+        if (parsedErr && typeof parsedErr === "object") {
+          const candidate = parsedErr.message || parsedErr.error || parsedErr.detail || "";
+          if (candidate && typeof candidate === "string" && candidate !== "null") {
+            extracted = candidate;
+          } else {
+            isMasked = true;
+          }
+        } else if (typeof parsedErr === "string" && parsedErr.trim()) {
+          extracted = parsedErr;
+        } else {
+          isMasked = true;
+        }
+      } catch {
+        extracted = rawErrText;
+      }
+    }
+
+    const safeMessage = isMasked
+      ? "The inference service encountered an unspecified error while processing this radiograph."
+      : sanitizeUserErrorMessage(
+          extracted,
+          "AI inference service returned an error while processing this radiograph."
+        );
+
+    const err = new Error(safeMessage);
+    err.isGradioSseError = true;
+    err.isMaskedGradioError = isMasked;
+    throw err;
   }
 
-  return JSON.parse(lastData);
+  if (completedData === null || !completedData) {
+    const err = new Error(
+      "Inference connection closed before results completed. Please try again."
+    );
+    err.isIncompleteSse = true;
+    throw err;
+  }
+
+  try {
+    return JSON.parse(completedData);
+  } catch {
+    const err = new Error("Inference stream returned malformed result data.");
+    err.isIncompleteSse = true;
+    throw err;
+  }
 }
 
 async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
@@ -604,8 +755,20 @@ function buildAnalysisRecord({
       synthesis.recommendation || "Automated inference completed via FractureAI backend.",
   };
 
-  saveAnalysis(record);
   return record;
+}
+
+async function persistCompletedAnalysis(record) {
+  try {
+    await saveAnalysisAsync(record);
+    return record;
+  } catch (storageErr) {
+    console.error("Failed to persist completed analysis:", storageErr);
+    record._persistenceError =
+      storageErr?.message ||
+      "Browser IndexedDB could not store this completed analysis. Download your PDF report before refreshing.";
+    return record;
+  }
 }
 
 function uploadFileWithXhr(url, fieldName, file, onProgress) {
@@ -701,8 +864,32 @@ function uploadFileWithXhr(url, fieldName, file, onProgress) {
   });
 }
 
-function isZeroGpuQuotaError(err) {
-  const msg = String(err?.message || "").toLowerCase();
+export function isPermanentClientError(err) {
+  if (!err) return false;
+  if (err.isPermanentClientError) return true;
+  if (err.httpStatus === 400 || err.httpStatus === 413 || err.httpStatus === 415 || err.httpStatus === 422) {
+    return true;
+  }
+  const msg = String(err.message || "").toLowerCase();
+  return (
+    msg.includes("unsupported") ||
+    msg.includes("corrupt") ||
+    msg.includes("not a valid image") ||
+    msg.includes("not a valid radiograph") ||
+    msg.includes("invalid image") ||
+    msg.includes("exceeds the maximum") ||
+    msg.includes("exceeds the server") ||
+    msg.includes("too small") ||
+    msg.includes("empty (0 bytes)") ||
+    msg.includes("zero bytes") ||
+    msg.includes("10 mb")
+  );
+}
+
+export function isZeroGpuQuotaError(err) {
+  if (!err || isPermanentClientError(err)) return false;
+  if (err.isQuotaError || err.isMaskedGradioError) return true;
+  const msg = String(err.message || "").toLowerCase();
   return (
     msg.includes("quota") ||
     msg.includes("exceeded") ||
@@ -713,57 +900,222 @@ function isZeroGpuQuotaError(err) {
   );
 }
 
-async function callGradioAnalyzeEndpoint(endpointName, remotePath, originalName, threshold) {
-  const callRes = await fetchWithTimeout(
-    `${API_BASE_URL}/gradio_api/call/${endpointName}`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        data: [
-          {
-            path: remotePath,
-            orig_name: originalName,
-            meta: { _type: "gradio.FileData" },
-          },
-          threshold,
-        ],
-      }),
-    },
-    30000
+function buildGradioHttpError(status, stageLabel, rawBody = "") {
+  let detail = "";
+  if (rawBody) {
+    try {
+      const parsed = JSON.parse(rawBody);
+      detail = parsed?.message || parsed?.error || parsed?.detail || "";
+    } catch {
+      // Ignore HTML/non-JSON bodies
+    }
+  }
+
+  if (status === 413) {
+    const err = new Error(
+      sanitizeUserErrorMessage(detail, "Radiograph image exceeds the 10 MB maximum upload limit (HTTP 413).")
+    );
+    err.httpStatus = 413;
+    err.isPermanentClientError = true;
+    return err;
+  }
+  if (status === 429) {
+    const err = new Error("ZeroGPU quota or rate limit exceeded (HTTP 429).");
+    err.httpStatus = 429;
+    err.isQuotaError = true;
+    return err;
+  }
+  if (status === 502 || status === 503 || status === 504) {
+    const err = new Error(
+      `AI inference Space is restarting or temporarily unavailable (${stageLabel} HTTP ${status}). Please try again in a few seconds.`
+    );
+    err.httpStatus = status;
+    err.isTransientServerError = true;
+    return err;
+  }
+  if (status === 400 || status === 415 || status === 422) {
+    const err = new Error(
+      sanitizeUserErrorMessage(
+        detail,
+        `Invalid radiograph request (${stageLabel} HTTP ${status}). Please verify the image file.`
+      )
+    );
+    err.httpStatus = status;
+    err.isPermanentClientError = true;
+    return err;
+  }
+  const err = new Error(
+    sanitizeUserErrorMessage(detail, `Inference request failed (${stageLabel} HTTP ${status}).`)
   );
+  err.httpStatus = status;
+  return err;
+}
 
-  if (callRes.status === 429) {
-    throw new Error("ZeroGPU quota exceeded (HTTP 429).");
-  }
-  if (!callRes.ok) {
-    throw new Error(`Inference endpoint rejected request (HTTP ${callRes.status}).`);
+const SSE_TRANSIENT_RETRY_DELAY_MS = 1500;
+
+async function submitGradioInferenceJob(endpointName, remotePath, originalName, threshold) {
+  let lastError = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    let callRes;
+    try {
+      callRes = await fetchWithTimeout(
+        `${API_BASE_URL}/gradio_api/call/${endpointName}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            data: [
+              {
+                path: remotePath,
+                orig_name: originalName,
+                meta: { _type: "gradio.FileData" },
+              },
+              threshold,
+            ],
+          }),
+        },
+        30000
+      );
+    } catch (err) {
+      if (err?.name === "AbortError") {
+        const timeoutErr = new Error(
+          "Inference submission timed out after 30 seconds while waiting for the server. Please retry."
+        );
+        timeoutErr.isTimeout = true;
+        throw timeoutErr;
+      }
+      lastError = new Error(
+        "Network error while contacting the AI inference server. Please check your connection and retry."
+      );
+      lastError.isTransientServerError = true;
+      if (attempt === 0) {
+        await delay(SSE_TRANSIENT_RETRY_DELAY_MS);
+        continue;
+      }
+      throw lastError;
+    }
+
+    if (!callRes.ok) {
+      const errText = await callRes.text().catch(() => "");
+      const httpErr = buildGradioHttpError(callRes.status, "submit", errText);
+      if (attempt === 0 && httpErr.isTransientServerError && !isPermanentClientError(httpErr)) {
+        lastError = httpErr;
+        await delay(SSE_TRANSIENT_RETRY_DELAY_MS);
+        continue;
+      }
+      throw httpErr;
+    }
+
+    let callJson = null;
+    try {
+      callJson = await callRes.json();
+    } catch {
+      const parseErr = new Error("Inference server returned malformed job submission metadata.");
+      parseErr.isTransientServerError = true;
+      if (attempt === 0) {
+        lastError = parseErr;
+        await delay(SSE_TRANSIENT_RETRY_DELAY_MS);
+        continue;
+      }
+      throw parseErr;
+    }
+
+    const eventId = callJson?.event_id;
+    if (!eventId) {
+      throw new Error("Inference server did not return a tracking event ID.");
+    }
+    return eventId;
   }
 
-  const { event_id: eventId } = await callRes.json();
-  if (!eventId) {
-    throw new Error("Inference server did not return an event ID.");
+  throw lastError || new Error("Failed to submit AI inference job.");
+}
+
+async function readGradioSseResultForEvent(endpointName, eventId) {
+  let lastError = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    let sseRes;
+    try {
+      sseRes = await fetchWithTimeout(
+        `${API_BASE_URL}/gradio_api/call/${endpointName}/${eventId}`,
+        { method: "GET" },
+        180000
+      );
+    } catch (err) {
+      if (err?.name === "AbortError") {
+        const timeoutErr = new Error(
+          "AI inference timed out after 180 seconds while waiting for results. Please try again."
+        );
+        timeoutErr.isTimeout = true;
+        throw timeoutErr;
+      }
+      lastError = new Error("Network connection dropped while streaming inference results.");
+      lastError.isTransientServerError = true;
+      if (attempt === 0) {
+        await delay(SSE_TRANSIENT_RETRY_DELAY_MS);
+        continue;
+      }
+      throw lastError;
+    }
+
+    if (!sseRes.ok) {
+      const errText = await sseRes.text().catch(() => "");
+      const httpErr = buildGradioHttpError(sseRes.status, "stream", errText);
+      // Safely reconnect to the SAME eventId once on transient 502/503/504 without creating duplicate jobs
+      if (attempt === 0 && httpErr.isTransientServerError && !isPermanentClientError(httpErr)) {
+        lastError = httpErr;
+        await delay(SSE_TRANSIENT_RETRY_DELAY_MS);
+        continue;
+      }
+      throw httpErr;
+    }
+
+    let sseText = "";
+    try {
+      sseText = await sseRes.text();
+    } catch (readErr) {
+      if (readErr?.name === "AbortError") {
+        const timeoutErr = new Error(
+          "AI inference stream timed out before completion. Please try again."
+        );
+        timeoutErr.isTimeout = true;
+        throw timeoutErr;
+      }
+      const streamDropErr = new Error("Inference response stream was interrupted before completion.");
+      streamDropErr.isIncompleteSse = true;
+      if (attempt === 0) {
+        lastError = streamDropErr;
+        await delay(SSE_TRANSIENT_RETRY_DELAY_MS);
+        continue;
+      }
+      throw streamDropErr;
+    }
+
+    try {
+      const outputs = parseGradioSse(sseText);
+      const payload = Array.isArray(outputs) ? outputs[2] : null;
+      if (!payload || typeof payload !== "object") {
+        const incompleteErr = new Error("Inference endpoint returned an incomplete result payload.");
+        incompleteErr.isIncompleteSse = true;
+        throw incompleteErr;
+      }
+      return payload;
+    } catch (sseErr) {
+      // Only re-poll the SAME eventId once if SSE stream was interrupted before event:complete
+      if (attempt === 0 && sseErr?.isIncompleteSse) {
+        lastError = sseErr;
+        await delay(SSE_TRANSIENT_RETRY_DELAY_MS);
+        continue;
+      }
+      throw sseErr;
+    }
   }
 
-  const sseRes = await fetchWithTimeout(
-    `${API_BASE_URL}/gradio_api/call/${endpointName}/${eventId}`,
-    { method: "GET" },
-    180000
-  );
+  throw lastError || new Error("Inference stream failed before returning results.");
+}
 
-  if (sseRes.status === 429) {
-    throw new Error("ZeroGPU quota exceeded (HTTP 429).");
-  }
-  if (!sseRes.ok) {
-    throw new Error(`Inference response stream failed (HTTP ${sseRes.status}).`);
-  }
-
-  const outputs = parseGradioSse(await sseRes.text());
-  const payload = Array.isArray(outputs) ? outputs[2] : null;
-  if (!payload || typeof payload !== "object") {
-    throw new Error("Inference endpoint returned an incomplete result payload.");
-  }
-  return payload;
+export async function callGradioAnalyzeEndpoint(endpointName, remotePath, originalName, threshold) {
+  const eventId = await submitGradioInferenceJob(endpointName, remotePath, originalName, threshold);
+  return readGradioSseResultForEvent(endpointName, eventId);
 }
 
 async function runGradioXrayAnalysis({
@@ -799,18 +1151,27 @@ async function runGradioXrayAnalysis({
   try {
     payload = await callGradioAnalyzeEndpoint("analyze", remotePath, file.name, threshold);
   } catch (gpuErr) {
-    if (!isZeroGpuQuotaError(gpuErr)) {
+    if (isPermanentClientError(gpuErr) || !isZeroGpuQuotaError(gpuErr)) {
       throw gpuErr;
     }
-    // ZeroGPU quota exhausted -> retry same uploaded image on CPU-only endpoint (no @spaces.GPU)
-    payload = await callGradioAnalyzeEndpoint("analyze_cpu", remotePath, file.name, threshold);
+    // ZeroGPU quota exhausted (explicit or masked by Gradio) -> retry same uploaded image on CPU-only endpoint
+    try {
+      payload = await callGradioAnalyzeEndpoint("analyze_cpu", remotePath, file.name, threshold);
+    } catch (cpuErr) {
+      if (cpuErr?.isMaskedGradioError) {
+        throw new Error(
+          "AI inference failed while processing the radiograph. Please verify the file is a valid PNG/JPG/WebP/BMP image (max 10 MB) and try again."
+        );
+      }
+      throw cpuErr;
+    }
   }
 
   if (typeof onUploadProgress === "function") onUploadProgress(100);
 
   payload.network_roundtrip_ms = Math.round(performance.now() - startedAt);
 
-  return buildAnalysisRecord({
+  const record = buildAnalysisRecord({
     payload,
     file,
     previewUrl,
@@ -819,6 +1180,7 @@ async function runGradioXrayAnalysis({
     patientName,
     threshold,
   });
+  return persistCompletedAnalysis(record);
 }
 
 /**
@@ -836,6 +1198,35 @@ export async function runXrayAnalysis({
 }) {
   if (!file || !(file instanceof File)) {
     throw new Error("A valid image file is required for backend inference.");
+  }
+
+  const ext = file.name && file.name.includes(".") ? file.name.split(".").pop().toLowerCase() : "";
+  const mime = String(file.type || "").toLowerCase();
+  if (ext === "heic" || ext === "heif" || HEIC_MIME_TYPES.has(mime)) {
+    const err = new Error(
+      "HEIC/HEIF photos (common on iOS/Android cameras) are not supported directly. Please select a PNG, JPG/JPEG, WebP, or BMP image."
+    );
+    err.isPermanentClientError = true;
+    throw err;
+  }
+  const hasAllowedExt = ALLOWED_IMAGE_EXTENSIONS.has(ext);
+  const hasAllowedMimeFallback = !ext && ALLOWED_IMAGE_MIME_TYPES.has(mime);
+  if (!hasAllowedExt && !hasAllowedMimeFallback) {
+    const err = new Error(
+      `Unsupported image format ".${ext || mime || "unknown"}". Allowed formats: PNG, JPG, JPEG, WebP, BMP.`
+    );
+    err.isPermanentClientError = true;
+    throw err;
+  }
+  if (file.size === 0) {
+    const err = new Error("Uploaded image file is empty (0 bytes).");
+    err.isPermanentClientError = true;
+    throw err;
+  }
+  if (file.size > MAX_UPLOAD_BYTES) {
+    const err = new Error("Uploaded image exceeds the maximum allowed size of 10 MB.");
+    err.isPermanentClientError = true;
+    throw err;
   }
 
   if (isGradioBackend(API_BASE_URL)) {
@@ -903,7 +1294,7 @@ export async function runXrayAnalysis({
 
   payload.network_roundtrip_ms = Math.round(performance.now() - startedAt);
 
-  return buildAnalysisRecord({
+  const record = buildAnalysisRecord({
     payload,
     file,
     previewUrl,
@@ -912,4 +1303,5 @@ export async function runXrayAnalysis({
     patientName,
     threshold,
   });
+  return persistCompletedAnalysis(record);
 }

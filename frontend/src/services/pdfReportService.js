@@ -1,5 +1,3 @@
-import { jsPDF } from "jspdf";
-
 function loadImageAsDataUrl(src) {
   return new Promise((resolve) => {
     if (!src) {
@@ -34,6 +32,7 @@ function loadImageAsDataUrl(src) {
  * Includes only real available values; unavailable items are marked clearly.
  */
 export async function generateAnalysisPdfReport(study) {
+  const { jsPDF } = await import("jspdf");
   const doc = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
   const pageW = doc.internal.pageSize.getWidth();
   let y = 0;

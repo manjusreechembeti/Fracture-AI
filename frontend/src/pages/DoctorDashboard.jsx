@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import { Link } from "react-router-dom";
 import {
   UploadCloud,
@@ -14,7 +14,7 @@ import {
   Stethoscope,
 } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
-import { getStoredAnalyses } from "../services/analysisService";
+import { getStoredAnalyses, getStoredAnalysesAsync } from "../services/analysisService";
 import { AnimatedSectionHeading } from "../components/ReactBitsText";
 import { PulseButton, SpotlightCard, StatusBadge } from "../components/UiverseComponents";
 import {
@@ -29,7 +29,17 @@ import { MODEL_METRICS } from "../data/researchData";
 
 export default function DoctorDashboard() {
   const { user } = useAuth();
-  const [analyses] = useState(() => getStoredAnalyses());
+  const [analyses, setAnalyses] = useState(() => getStoredAnalyses());
+
+  useEffect(() => {
+    let cancelled = false;
+    getStoredAnalysesAsync().then((list) => {
+      if (!cancelled) setAnalyses(list);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   const [searchQuery, setSearchQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
 

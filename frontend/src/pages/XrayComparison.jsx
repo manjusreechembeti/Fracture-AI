@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import { Link } from "react-router-dom";
 import {
   Columns,
@@ -11,7 +11,12 @@ import {
   Flame,
 } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
-import { getStoredAnalyses, getPatientReports } from "../services/analysisService";
+import {
+  getStoredAnalyses,
+  getPatientReports,
+  getStoredAnalysesAsync,
+  getPatientReportsAsync,
+} from "../services/analysisService";
 import { AnimatedSectionHeading } from "../components/ReactBitsText";
 import { PulseButton, StatusBadge } from "../components/UiverseComponents";
 import { EmptyState, MedicalDisclaimerBanner } from "../components/ui/DashboardKit";
@@ -181,16 +186,34 @@ function StudyComparePane({
 
 export default function XrayComparison() {
   const { user } = useAuth();
-  const studies =
-    user?.role === "Patient"
-      ? getPatientReports(user?.patientId || "PT-8821")
-      : getStoredAnalyses();
+  const isPatient = user?.role === "Patient";
+  const [studies, setStudies] = useState(() =>
+    isPatient ? getPatientReports(user?.patientId || "PT-8821") : getStoredAnalyses()
+  );
 
   const [studyAId, setStudyAId] = useState(() => studies[0]?.id || "");
   const [studyBId, setStudyBId] = useState(() => studies[1]?.id || studies[0]?.id || "");
   const [zoom, setZoom] = useState(1);
   const [showBoxes, setShowBoxes] = useState(true);
   const [showGradcam, setShowGradcam] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    const loader = isPatient
+      ? getPatientReportsAsync(user?.patientId || "PT-8821")
+      : getStoredAnalysesAsync();
+    loader.then((list) => {
+      if (cancelled) return;
+      setStudies(list);
+      setStudyAId((prev) => (prev && list.some((s) => s.id === prev) ? prev : list[0]?.id || ""));
+      setStudyBId((prev) =>
+        prev && list.some((s) => s.id === prev) ? prev : list[1]?.id || list[0]?.id || ""
+      );
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isPatient, user?.patientId]);
 
   const studyA = studies.find((s) => s.id === studyAId) || studies[0];
   const studyB = studies.find((s) => s.id === studyBId) || studies[1] || studies[0];

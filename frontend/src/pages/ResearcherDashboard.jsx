@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import { Link } from "react-router-dom";
 import {
   ResponsiveContainer,
@@ -25,7 +25,7 @@ import {
 } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
 import { useTheme } from "../context/ThemeContext";
-import { getStoredAnalyses } from "../services/analysisService";
+import { getStoredAnalyses, getStoredAnalysesAsync } from "../services/analysisService";
 import { MODEL_METRICS, MURA_DATASET_STATS } from "../data/researchData";
 import { AnimatedSectionHeading } from "../components/ReactBitsText";
 import { PulseButton, StatusBadge } from "../components/UiverseComponents";
@@ -39,7 +39,17 @@ import {
 export default function ResearcherDashboard() {
   const { user } = useAuth();
   const { isDark } = useTheme();
-  const [analyses] = useState(() => getStoredAnalyses());
+  const [analyses, setAnalyses] = useState(() => getStoredAnalyses());
+
+  useEffect(() => {
+    let cancelled = false;
+    getStoredAnalysesAsync().then((list) => {
+      if (!cancelled) setAnalyses(list);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   const [activeConfusionModel, setActiveConfusionModel] = useState("densenet169");
 
   // Filter MURA classification models (DenseNet-169, ResNet-50, EfficientNet-B0) separately from YOLOv7

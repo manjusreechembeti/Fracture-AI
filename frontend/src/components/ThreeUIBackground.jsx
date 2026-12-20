@@ -1,6 +1,11 @@
-import React, { useEffect, useRef, useState } from "react";
-import { DotMatrixBackground } from "@designcodeio/threeui/components/DotMatrixBackground";
+import React, { Suspense, lazy, useEffect, useRef, useState } from "react";
 import { useTheme } from "../context/ThemeContext";
+
+const DotMatrixBackground = lazy(() =>
+  import("@designcodeio/threeui/components/DotMatrixBackground").then((mod) => ({
+    default: mod.DotMatrixBackground,
+  }))
+);
 
 /**
  * ThreeUI Background Wrapper
@@ -141,16 +146,18 @@ export default function ThreeUIBackground({
   return (
     <div className="fixed inset-0 pointer-events-none z-0 overflow-hidden" aria-hidden="true">
       {/* Authentic ThreeUI WebGL DotMatrix shader tuned to Turquoise (#178582) */}
-      <DotMatrixBackground
-        className="w-full h-full"
-        speed={reducedMotion ? 0 : variant === "hero" ? 0.75 : 0.45}
-        gridScale={variant === "hero" ? 54 : 68}
-        mouseAmount={reducedMotion ? 0 : 0.03}
-        pulseSpeed={0.35}
-        radius={0.14}
-        opacity={isDark ? (variant === "hero" ? 0.22 : 0.11) : (variant === "hero" ? 0.09 : 0.05)}
-        hue={-10}
-      />
+      <Suspense fallback={null}>
+        <DotMatrixBackground
+          className="w-full h-full"
+          speed={reducedMotion ? 0 : variant === "hero" ? 0.75 : 0.45}
+          gridScale={variant === "hero" ? 54 : 68}
+          mouseAmount={reducedMotion ? 0 : 0.03}
+          pulseSpeed={0.35}
+          radius={0.14}
+          opacity={isDark ? (variant === "hero" ? 0.22 : 0.11) : (variant === "hero" ? 0.09 : 0.05)}
+          hue={-10}
+        />
+      </Suspense>
 
       {/* Spatial Constellation & Scanline Overlay */}
       <canvas

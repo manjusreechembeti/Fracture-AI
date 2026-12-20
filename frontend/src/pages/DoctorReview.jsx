@@ -2,7 +2,7 @@ import React, { useState, useEffect } from "react";
 import { Link } from "react-router-dom";
 import { Eye, Save } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
-import { getStoredAnalyses, updateDoctorReview } from "../services/analysisService";
+import { getStoredAnalysesAsync, updateDoctorReviewAsync } from "../services/analysisService";
 import { AnimatedSectionHeading } from "../components/ReactBitsText";
 import { PulseButton, StatusBadge, Toast } from "../components/UiverseComponents";
 
@@ -16,14 +16,20 @@ export default function DoctorReview() {
   const [isSaving, setIsSaving] = useState(false);
 
   useEffect(() => {
-    const list = getStoredAnalyses();
-    setAnalyses(list);
-    if (list.length > 0) {
-      const pending = list.find((a) => a.reviewStatus === "Pending") || list[0];
-      setSelectedStudyId(pending.id);
-      setReviewStatus(pending.reviewStatus || "Pending");
-      setDoctorNotes(pending.doctorNotes || "");
-    }
+    let cancelled = false;
+    getStoredAnalysesAsync().then((list) => {
+      if (cancelled) return;
+      setAnalyses(list);
+      if (list.length > 0) {
+        const pending = list.find((a) => a.reviewStatus === "Pending") || list[0];
+        setSelectedStudyId(pending.id);
+        setReviewStatus(pending.reviewStatus || "Pending");
+        setDoctorNotes(pending.doctorNotes || "");
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const selectedStudy = analyses.find((a) => a.id === selectedStudyId) || analyses[0];
@@ -34,11 +40,11 @@ export default function DoctorReview() {
     setDoctorNotes(study.doctorNotes || "");
   };
 
-  const handleSaveReview = () => {
+  const handleSaveReview = async () => {
     if (!selectedStudy) return;
     setIsSaving(true);
-    setTimeout(() => {
-      const updated = updateDoctorReview(selectedStudy.id, {
+    try {
+      const updated = await updateDoctorReviewAsync(selectedStudy.id, {
         reviewStatus,
         doctorNotes,
         reviewerName: user?.name || "Attending Clinician",
@@ -47,13 +53,20 @@ export default function DoctorReview() {
       setAnalyses((prev) =>
         prev.map((a) => (a.id === selectedStudy.id ? { ...a, ...updated } : a))
       );
-      setIsSaving(false);
       setToastMessage({
         title: "Clinical Review Saved",
         message: `Study ${selectedStudy.id} updated to ${reviewStatus}.`,
         type: "success",
       });
-    }, 350);
+    } catch (err) {
+      setToastMessage({
+        title: "Review Save Failed",
+        message: err?.message || "Could not persist clinical review to IndexedDB.",
+        type: "error",
+      });
+    } finally {
+      setIsSaving(false);
+    }
   };
 
   return (

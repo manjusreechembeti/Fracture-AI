@@ -10,6 +10,8 @@ Gradio ZeroGPU + CPU Fallback Entrypoint for FractureAI
 - Exposes named Gradio API endpoints: `analyze`, `analyze_cpu`, and `status`.
 """
 
+import inspect
+import re
 import time
 from typing import Any, Dict, Optional, Tuple
 
@@ -32,11 +34,15 @@ except ImportError:
     spaces = _LocalSpacesFallback()
 
 from inference_zerogpu import (  # noqa: E402
+    CPU_MAX_CONCURRENT,
+    CpuBusyTimeoutError,
     DEFAULT_CONF_THRESHOLD,
+    MAX_UPLOAD_MB,
     decode_png_data_uri,
     draw_detections_on_image,
     get_model_status,
     initialize_models,
+    recover_missing_models,
     run_densenet_and_gradcam,
     run_densenet_cpu_fallback,
     run_yolov7_cpu,
@@ -46,6 +52,17 @@ from inference_zerogpu import (  # noqa: E402
 
 # Official ZeroGPU lifecycle: download, verify SHA-256, load strict=True, and place onto module CUDA/CPU at startup
 initialize_models()
+
+
+def _sanitize_client_error(message: str) -> str:
+    """Strip server file paths, tokens, and tracebacks from user-facing Gradio errors."""
+    text = str(message or "").strip()
+    if not text:
+        return "Unable to process radiograph request."
+    text = re.sub(r"hf_[A-Za-z0-9]{10,}", "[REDACTED]", text)
+    text = re.sub(r"(?:/tmp/gradio/[^\s\"']+|[A-Za-z]:\\[^\s\"']+)", "[file]", text)
+    first_line = text.splitlines()[0].strip()
+    return first_line[:240] if first_line else "Unable to process radiograph request."
 
 
 def _is_zerogpu_quota_error(exc: Exception) -> bool:
@@ -73,7 +90,7 @@ def _run_pipeline(
     try:
         pil_img, image_meta = validate_uploaded_image(image_path)
     except ValueError as exc:
-        raise gr.Error(str(exc)) from exc
+        raise gr.Error(_sanitize_client_error(str(exc))) from exc
 
     try:
         conf_threshold = max(0.01, min(0.99, float(threshold)))
@@ -82,6 +99,13 @@ def _run_pipeline(
 
     start_total = time.time()
     rgb_img = pil_img.convert("RGB")
+    try:
+        pil_img.close()
+    except Exception:
+        pass
+
+    # Safe recovery if initial startup download experienced a transient outage
+    recover_missing_models()
 
     # 1. Run YOLOv7 ONNX independently on CPU (0s ZeroGPU quota cost)
     yolo_res = run_yolov7_cpu(rgb_img, threshold=conf_threshold)
@@ -90,20 +114,23 @@ def _run_pipeline(
     fallback_used = False
     fallback_reason = None
 
-    if use_gpu:
-        try:
-            densenet_res, gradcam_res = run_densenet_gpu(rgb_img)
-        except Exception as exc:
-            if _is_zerogpu_quota_error(exc):
-                fallback_used = True
-                fallback_reason = "ZeroGPU quota exceeded; executed DenseNet-169 and Grad-CAM on Server CPU."
-                densenet_res, gradcam_res = run_densenet_cpu_fallback(rgb_img)
-            else:
-                raise
-    else:
-        fallback_used = True
-        fallback_reason = "Executed directly on Server CPU fallback endpoint."
-        densenet_res, gradcam_res = run_densenet_cpu_fallback(rgb_img)
+    try:
+        if use_gpu:
+            try:
+                densenet_res, gradcam_res = run_densenet_gpu(rgb_img)
+            except Exception as exc:
+                if _is_zerogpu_quota_error(exc):
+                    fallback_used = True
+                    fallback_reason = "ZeroGPU quota exceeded; executed DenseNet-169 and Grad-CAM on Server CPU."
+                    densenet_res, gradcam_res = run_densenet_cpu_fallback(rgb_img)
+                else:
+                    raise
+        else:
+            fallback_used = True
+            fallback_reason = "Executed directly on Server CPU fallback endpoint."
+            densenet_res, gradcam_res = run_densenet_cpu_fallback(rgb_img)
+    except CpuBusyTimeoutError as exc:
+        raise gr.Error(_sanitize_client_error(str(exc))) from exc
 
     if not densenet_res.get("available") and not yolo_res.get("available"):
         raise gr.Error(
@@ -217,11 +244,19 @@ with gr.Blocks(title="FractureAI — ZeroGPU + CPU Fallback Inference Backend") 
         api_name="analyze",
     )
 
+    _cpu_click_kwargs: Dict[str, Any] = {}
+    try:
+        if "concurrency_limit" in inspect.signature(analyze_cpu_btn.click).parameters:
+            _cpu_click_kwargs["concurrency_limit"] = CPU_MAX_CONCURRENT
+    except Exception:
+        pass
+
     analyze_cpu_btn.click(
         fn=analyze_xray_cpu,
         inputs=[image_input, threshold_slider],
         outputs=[yolo_preview, gradcam_preview, result_json],
         api_name="analyze_cpu",
+        **_cpu_click_kwargs,
     )
 
     status_btn.click(
@@ -238,5 +273,19 @@ with gr.Blocks(title="FractureAI — ZeroGPU + CPU Fallback Inference Backend") 
     )
 
 
+def build_launch_kwargs() -> Dict[str, Any]:
+    """Build Gradio 6-compatible launch flags safely for installed Gradio version."""
+    kwargs: Dict[str, Any] = {}
+    try:
+        params = inspect.signature(demo.launch).parameters
+        if "show_error" in params:
+            kwargs["show_error"] = True
+        if "max_file_size" in params:
+            kwargs["max_file_size"] = f"{MAX_UPLOAD_MB}mb"
+    except Exception:
+        pass
+    return kwargs
+
+
 if __name__ == "__main__":
-    demo.launch()
+    demo.launch(**build_launch_kwargs())

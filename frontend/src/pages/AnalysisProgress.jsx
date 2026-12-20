@@ -1,46 +1,85 @@
 import React, { useState, useEffect } from "react";
-import { useParams, useNavigate, Link } from "react-router-dom";
-import { CheckCircle2, Clock, ArrowRight } from "lucide-react";
-import { getAnalysisById } from "../services/analysisService";
+import { useParams, useNavigate, useLocation, Link } from "react-router-dom";
+import { CheckCircle2, Clock, ArrowRight, AlertCircle } from "lucide-react";
+import { getAnalysisByIdAsync, canUserAccessStudy } from "../services/analysisService";
 import { useAuth, getDashboardRouteForRole } from "../context/AuthContext";
 import { RadarLoader, PulseButton, StatusBadge } from "../components/UiverseComponents";
 
 export default function AnalysisProgress() {
   const { analysisId } = useParams();
   const navigate = useNavigate();
+  const location = useLocation();
   const { user } = useAuth();
 
   const [study, setStudy] = useState(null);
+  const [isLoadingStudy, setIsLoadingStudy] = useState(true);
+  const [accessDenied, setAccessDenied] = useState(false);
   const [pipelineStep, setPipelineStep] = useState(1);
   const [isCompleted, setIsCompleted] = useState(false);
 
   useEffect(() => {
-    const record = getAnalysisById(analysisId);
-    if (!record) {
-      const timer = setTimeout(() => navigate(getDashboardRouteForRole(user?.role)), 1500);
-      return () => clearTimeout(timer);
-    }
-    setStudy(record);
+    let cancelled = false;
+    let redirectTimer = null;
+    let t1 = null;
+    let t2 = null;
 
-    const t1 = setTimeout(() => setPipelineStep(2), 500);
-    const t2 = setTimeout(() => {
-      setPipelineStep(3);
-      setIsCompleted(true);
-    }, 1100);
+    setIsLoadingStudy(true);
+    setAccessDenied(false);
+    getAnalysisByIdAsync(analysisId).then((record) => {
+      if (cancelled) return;
+      setIsLoadingStudy(false);
+
+      if (!record) {
+        setStudy(null);
+        redirectTimer = setTimeout(() => navigate(getDashboardRouteForRole(user?.role)), 1500);
+        return;
+      }
+
+      if (!canUserAccessStudy(user, record)) {
+        setStudy(null);
+        setAccessDenied(true);
+        redirectTimer = setTimeout(() => navigate(getDashboardRouteForRole(user?.role)), 1500);
+        return;
+      }
+
+      setStudy(record);
+      t1 = setTimeout(() => setPipelineStep(2), 500);
+      t2 = setTimeout(() => {
+        setPipelineStep(3);
+        setIsCompleted(true);
+      }, 1100);
+    });
 
     return () => {
-      clearTimeout(t1);
-      clearTimeout(t2);
+      cancelled = true;
+      if (redirectTimer) clearTimeout(redirectTimer);
+      if (t1) clearTimeout(t1);
+      if (t2) clearTimeout(t2);
     };
-  }, [analysisId, navigate, user?.role]);
+  }, [analysisId, navigate, user]);
 
-  if (!study) {
+  if (isLoadingStudy) {
     return (
       <div className="min-h-[50vh] flex flex-col items-center justify-center">
         <RadarLoader message="Locating Study Record..." />
       </div>
     );
   }
+
+  if (!study) {
+    return (
+      <div className="min-h-[50vh] flex flex-col items-center justify-center space-y-3 text-center px-4">
+        <AlertCircle className="w-8 h-8 text-[#D97706]" />
+        <p className="text-xs text-[var(--text-secondary)] font-mono">
+          {accessDenied
+            ? "Access restricted: Patients can only view studies assigned to their own Patient ID. Redirecting..."
+            : "Study record not found in storage. Redirecting to dashboard..."}
+        </p>
+      </div>
+    );
+  }
+
+  const persistenceError = study?._persistenceError || location.state?.persistenceError || null;
 
   const activeModels = [
     study.predictions?.densenet169,
@@ -65,7 +104,10 @@ export default function AnalysisProgress() {
         </div>
 
         {isCompleted && (
-          <Link to={`/results/${study.id}`}>
+          <Link
+            to={`/results/${study.id}`}
+            state={persistenceError ? { persistenceError } : undefined}
+          >
             <PulseButton variant="primary">
               <span>Inspect Results</span>
               <ArrowRight className="w-4 h-4" />
@@ -73,6 +115,19 @@ export default function AnalysisProgress() {
           </Link>
         )}
       </div>
+
+      {persistenceError && (
+        <div
+          role="alert"
+          className="p-4 rounded-2xl bg-[#DC2626]/10 border border-[#DC2626]/35 text-[#DC2626] text-xs flex items-start gap-3"
+        >
+          <AlertCircle className="w-5 h-5 shrink-0 mt-0.5" />
+          <div>
+            <span className="font-bold block">Browser Storage Persistence Error</span>
+            <span>{persistenceError}</span>
+          </div>
+        </div>
+      )}
 
       {/* 3-Step Pipeline Tracker */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -131,7 +186,11 @@ export default function AnalysisProgress() {
                 Provider: {study.inferenceProvider || "FractureAI Backend"}
                 {study.totalLatencyMs ? ` • ${study.totalLatencyMs} ms` : ""}
               </p>
-              <Link to={`/results/${study.id}`} className="block pt-1">
+              <Link
+                to={`/results/${study.id}`}
+                state={persistenceError ? { persistenceError } : undefined}
+                className="block pt-1"
+              >
                 <PulseButton variant="primary" className="w-full">
                   <span>Open Detailed Results</span>
                   <ArrowRight className="w-4 h-4" />

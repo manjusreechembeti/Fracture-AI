@@ -3,7 +3,7 @@ import { Link, useNavigate, useLocation } from "react-router-dom";
 import { Menu, Bell, User, Calendar, LogOut, Settings as SettingsIcon } from "lucide-react";
 import { useAuth } from "../../context/AuthContext";
 import { useTheme } from "../../context/ThemeContext";
-import { checkBackendHealth, getStoredAnalyses } from "../../services/analysisService";
+import { checkBackendHealth, getStoredAnalysesAsync } from "../../services/analysisService";
 import { UiverseThemeToggle } from "../UiverseComponents";
 import { DropdownMenu } from "../ui/DashboardKit";
 
@@ -32,28 +32,36 @@ export default function Header({ onToggleMobileMenu }) {
     let mounted = true;
 
     async function checkHealth() {
+      if (typeof document !== "undefined" && document.hidden) return;
       const res = await checkBackendHealth();
       if (mounted) setBackendStatus(res);
     }
 
-    function loadNotifications() {
-      const studies = getStoredAnalyses().slice(0, 3);
-      setRecentNotifications(
-        studies.map((s) => ({
-          id: s.id,
-          text: `${s.id} (${s.anatomicalRegion}): ${s.studyAbnormality} • ${s.reviewStatus}`,
-          time: new Date(s.date).toLocaleDateString(),
-          link: `/results/${s.id}`,
-        }))
-      );
-    }
-
     checkHealth();
-    loadNotifications();
-    const interval = setInterval(checkHealth, 25000);
+    const interval = setInterval(checkHealth, 60000);
     return () => {
       mounted = false;
       clearInterval(interval);
+    };
+  }, []);
+
+  useEffect(() => {
+    let mounted = true;
+    getStoredAnalysesAsync()
+      .then((studies) => {
+        if (!mounted) return;
+        setRecentNotifications(
+          studies.slice(0, 3).map((s) => ({
+            id: s.id,
+            text: `${s.id} (${s.anatomicalRegion}): ${s.studyAbnormality} • ${s.reviewStatus}`,
+            time: new Date(s.date).toLocaleDateString(),
+            link: `/results/${s.id}`,
+          }))
+        );
+      })
+      .catch(() => {});
+    return () => {
+      mounted = false;
     };
   }, [location.pathname]);
 
@@ -89,7 +97,7 @@ export default function Header({ onToggleMobileMenu }) {
         <div className="flex items-center gap-3 min-w-0">
           <button
             onClick={onToggleMobileMenu}
-            className="p-2 rounded-xl text-[var(--text-primary)] hover:bg-[#178582]/12 lg:hidden cursor-pointer"
+            className="min-w-[44px] min-h-[44px] p-2 rounded-xl text-[var(--text-primary)] hover:bg-[#178582]/12 lg:hidden cursor-pointer flex items-center justify-center"
             aria-label="Open Navigation Menu"
           >
             <Menu className="w-5 h-5" />

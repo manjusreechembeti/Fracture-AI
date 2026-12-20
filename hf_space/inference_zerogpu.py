@@ -11,11 +11,14 @@ Follows official ZeroGPU lifecycle:
 """
 
 import base64
+import gc
 import hashlib
 import io
 import os
+import re
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
@@ -61,6 +64,31 @@ MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
 ALLOWED_EXTENSIONS = {"png", "jpg", "jpeg", "webp", "bmp"}
 DEFAULT_CONF_THRESHOLD = 0.20
 
+# Model download retry & recovery settings
+DOWNLOAD_MAX_ATTEMPTS = int(os.environ.get("MODEL_DOWNLOAD_MAX_ATTEMPTS", 3))
+DOWNLOAD_CONNECT_TIMEOUT_S = float(os.environ.get("MODEL_DOWNLOAD_CONNECT_TIMEOUT_S", 15.0))
+DOWNLOAD_READ_TIMEOUT_S = float(os.environ.get("MODEL_DOWNLOAD_READ_TIMEOUT_S", 120.0))
+DOWNLOAD_BACKOFF_BASE_S = float(os.environ.get("MODEL_DOWNLOAD_BACKOFF_BASE_S", 1.5))
+RECOVERY_COOLDOWN_S = float(os.environ.get("MODEL_RECOVERY_COOLDOWN_S", 30.0))
+
+# CPU resource protection settings
+CPU_MAX_CONCURRENT = max(1, int(os.environ.get("CPU_MAX_CONCURRENT", 1)))
+CPU_QUEUE_TIMEOUT_S = float(os.environ.get("CPU_QUEUE_TIMEOUT_S", 25.0))
+CPU_TORCH_THREADS = max(1, min(2, os.cpu_count() or 2))
+
+TRANSIENT_HTTP_STATUSES = {408, 429, 500, 502, 503, 504}
+
+
+class CpuBusyTimeoutError(RuntimeError):
+    """Raised when CPU inference semaphore wait times out."""
+
+
+def _sanitize_status_error(msg: str) -> str:
+    text = str(msg or "").strip()
+    text = re.sub(r"hf_[A-Za-z0-9]{10,}", "[REDACTED]", text)
+    text = re.sub(r"(?:/tmp/[^\s\"']+|[A-Za-z]:\\[^\s\"']+)", "[path]", text)
+    return text[:260]
+
 YOLOV7_CLASS_NAMES: Dict[int, str] = {
     0: "boneanomaly",
     1: "bonelesion",
@@ -78,8 +106,11 @@ NON_PATHOLOGICAL_CLASSES = {"text", "metal"}
 # Root module-level PyTorch device (ZeroGPU enables CUDA emulation here at startup)
 _densenet_device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-_init_lock = threading.Lock()
+_init_lock = threading.RLock()
 _cpu_init_lock = threading.Lock()
+_cpu_inference_semaphore = threading.BoundedSemaphore(CPU_MAX_CONCURRENT)
+_init_in_progress = False
+_last_recovery_attempt_ts = 0.0
 _densenet_model = None
 _densenet_loaded = False
 _densenet_error = ""
@@ -97,6 +128,28 @@ densenet_transform = transforms.Compose([
     transforms.ToTensor(),
     transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
 ])
+
+
+def _configure_cpu_threads() -> None:
+    """Cap PyTorch CPU threads conservatively to avoid container thread thrashing."""
+    try:
+        torch.set_num_threads(CPU_TORCH_THREADS)
+    except Exception:
+        pass
+
+
+@contextmanager
+def cpu_inference_slot(timeout_seconds: float = CPU_QUEUE_TIMEOUT_S):
+    """Acquire bounded CPU inference slot and always release on completion or error."""
+    acquired = _cpu_inference_semaphore.acquire(timeout=timeout_seconds)
+    if not acquired:
+        raise CpuBusyTimeoutError(
+            "Server CPU inference queue is currently busy processing another radiograph. Please wait a few seconds and try again."
+        )
+    try:
+        yield
+    finally:
+        _cpu_inference_semaphore.release()
 
 
 def _file_sha256(path: Path) -> str:
@@ -135,7 +188,11 @@ def download_and_verify_model(
     expected_sha256: str,
     label: str,
 ) -> Tuple[bool, str]:
-    """Ensure model exists locally and matches expected SHA-256 checksum."""
+    """
+    Ensure model exists locally and matches expected SHA-256 checksum.
+    Retries transient network/HTTP errors up to DOWNLOAD_MAX_ATTEMPTS with exponential backoff.
+    Never overwrites a valid existing checkpoint with an incomplete download.
+    """
     expected_clean = (expected_sha256 or "").strip().lower()
 
     if dest_path.exists() and dest_path.stat().st_size > 1024 * 1024:
@@ -154,53 +211,94 @@ def download_and_verify_model(
 
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = dest_path.with_suffix(dest_path.suffix + ".downloading")
+    headers = {}
+    hf_token = os.environ.get("HF_TOKEN", "").strip()
+    if hf_token and "huggingface.co" in url.lower():
+        headers["Authorization"] = f"Bearer {hf_token}"
 
-    try:
-        print(f"[Model Bootstrap] Downloading {label} from {url}...")
-        headers = {}
-        hf_token = os.environ.get("HF_TOKEN", "").strip()
-        if hf_token and "huggingface.co" in url.lower():
-            headers["Authorization"] = f"Bearer {hf_token}"
+    last_error = f"Failed to download {label}."
+    max_attempts = max(1, DOWNLOAD_MAX_ATTEMPTS)
 
-        with requests.get(
-            url,
-            headers=headers,
-            stream=True,
-            timeout=300,
-            allow_redirects=True,
-        ) as resp:
-            resp.raise_for_status()
-            ctype = (resp.headers.get("Content-Type") or "").lower()
-            if "text/html" in ctype:
-                return False, f"{label} URL returned an HTML page instead of a binary model file."
-
-            with open(tmp_path, "wb") as f:
-                for chunk in resp.iter_content(chunk_size=1048576):
-                    if chunk:
-                        f.write(chunk)
-
-        size_bytes = tmp_path.stat().st_size
-        if size_bytes < 1024 * 1024:
+    for attempt in range(1, max_attempts + 1):
+        try:
             tmp_path.unlink(missing_ok=True)
-            return False, f"Downloaded {label} file is unexpectedly small ({size_bytes} bytes)."
+            print(f"[Model Bootstrap] Downloading {label} (attempt {attempt}/{max_attempts})...")
+            with requests.get(
+                url,
+                headers=headers,
+                stream=True,
+                timeout=(DOWNLOAD_CONNECT_TIMEOUT_S, DOWNLOAD_READ_TIMEOUT_S),
+                allow_redirects=True,
+            ) as resp:
+                if resp.status_code in TRANSIENT_HTTP_STATUSES:
+                    raise requests.exceptions.HTTPError(
+                        f"Transient HTTP {resp.status_code} while downloading {label}",
+                        response=resp,
+                    )
+                resp.raise_for_status()
 
-        actual_sha256 = _file_sha256(tmp_path)
-        if expected_clean and actual_sha256 != expected_clean:
-            tmp_path.unlink(missing_ok=True)
-            return False, (
-                f"{label} SHA-256 verification failed "
-                f"(expected {expected_clean}, got {actual_sha256})."
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                if "text/html" in ctype:
+                    return False, f"{label} URL returned an HTML page instead of a binary model file."
+
+                with open(tmp_path, "wb") as f:
+                    for chunk in resp.iter_content(chunk_size=1048576):
+                        if chunk:
+                            f.write(chunk)
+
+            size_bytes = tmp_path.stat().st_size if tmp_path.exists() else 0
+            if size_bytes < 1024 * 1024:
+                tmp_path.unlink(missing_ok=True)
+                last_error = f"Downloaded {label} file is unexpectedly small ({size_bytes} bytes)."
+                # Small payload may be a truncated transient response; retry if attempts remain
+                if attempt < max_attempts:
+                    time.sleep(DOWNLOAD_BACKOFF_BASE_S * (2 ** (attempt - 1)))
+                    continue
+                return False, last_error
+
+            actual_sha256 = _file_sha256(tmp_path)
+            if expected_clean and actual_sha256 != expected_clean:
+                tmp_path.unlink(missing_ok=True)
+                return False, (
+                    f"{label} SHA-256 verification failed "
+                    f"(expected {expected_clean[:16]}..., got {actual_sha256[:16]}...)."
+                )
+
+            # Double-check we never overwrite a valid existing checkpoint unnecessarily
+            if dest_path.exists() and expected_clean and _file_sha256(dest_path) == expected_clean:
+                tmp_path.unlink(missing_ok=True)
+                return True, ""
+
+            os.replace(tmp_path, dest_path)
+            print(
+                f"[Model Bootstrap] Verified {label} "
+                f"({round(size_bytes / (1024 * 1024), 2)} MB, sha256={actual_sha256[:12]}...)"
             )
+            return True, ""
 
-        os.replace(tmp_path, dest_path)
-        print(
-            f"[Model Bootstrap] Verified {label} "
-            f"({round(size_bytes / (1024 * 1024), 2)} MB, sha256={actual_sha256[:12]}...)"
-        )
-        return True, ""
-    except Exception as exc:
-        tmp_path.unlink(missing_ok=True)
-        return False, f"Failed to download {label}: {exc}"
+        except (
+            requests.exceptions.Timeout,
+            requests.exceptions.ConnectionError,
+            requests.exceptions.ChunkedEncodingError,
+        ) as exc:
+            tmp_path.unlink(missing_ok=True)
+            last_error = _sanitize_status_error(f"Transient network error downloading {label}: {exc}")
+        except requests.exceptions.HTTPError as exc:
+            tmp_path.unlink(missing_ok=True)
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            last_error = _sanitize_status_error(f"HTTP error downloading {label}: {exc}")
+            if status not in TRANSIENT_HTTP_STATUSES:
+                return False, last_error
+        except Exception as exc:
+            tmp_path.unlink(missing_ok=True)
+            return False, _sanitize_status_error(f"Failed to download {label}: {exc}")
+
+        if attempt < max_attempts:
+            backoff_s = DOWNLOAD_BACKOFF_BASE_S * (2 ** (attempt - 1))
+            print(f"[Model Bootstrap] Retrying {label} in {backoff_s:.1f}s...")
+            time.sleep(backoff_s)
+
+    return False, last_error
 
 
 def _load_densenet_checkpoint(target_device: torch.device) -> nn.Module:
@@ -230,32 +328,35 @@ def init_densenet() -> bool:
     """Download, verify SHA-256, strictly load, and place DenseNet-169 on module CUDA/CPU device."""
     global _densenet_model, _densenet_loaded, _densenet_error
 
-    if _densenet_loaded and _densenet_model is not None:
-        return True
+    with _init_lock:
+        if _densenet_loaded and _densenet_model is not None:
+            return True
 
-    ok, err = download_and_verify_model(
-        DENSENET_PATH,
-        DENSENET_MODEL_URL,
-        DENSENET_SHA256,
-        "DenseNet-169 checkpoint",
-    )
-    if not ok:
-        _densenet_error = err
-        return False
+        ok, err = download_and_verify_model(
+            DENSENET_PATH,
+            DENSENET_MODEL_URL,
+            DENSENET_SHA256,
+            "DenseNet-169 checkpoint",
+        )
+        if not ok:
+            _densenet_error = err
+            return False
 
-    try:
-        model = _load_densenet_checkpoint(_densenet_device)
-        _densenet_model = model
-        _densenet_loaded = True
-        _densenet_error = ""
-        print(f"[DenseNet-169] Loaded strict=True onto {_densenet_device}")
-        return True
-    except Exception as exc:
-        _densenet_model = None
-        _densenet_loaded = False
-        _densenet_error = f"Failed to load DenseNet-169 checkpoint: {exc}"
-        print(f"[DenseNet-169 Error]: {exc}")
-        return False
+        try:
+            if _densenet_device.type == "cpu":
+                _configure_cpu_threads()
+            model = _load_densenet_checkpoint(_densenet_device)
+            _densenet_model = model
+            _densenet_loaded = True
+            _densenet_error = ""
+            print(f"[DenseNet-169] Loaded strict=True onto {_densenet_device}")
+            return True
+        except Exception as exc:
+            _densenet_model = None
+            _densenet_loaded = False
+            _densenet_error = _sanitize_status_error(f"Failed to load DenseNet-169 checkpoint: {exc}")
+            print(f"[DenseNet-169 Error]: {exc}")
+            return False
 
 
 def init_densenet_cpu() -> bool:
@@ -275,6 +376,12 @@ def init_densenet_cpu() -> bool:
         return True
 
     with _cpu_init_lock:
+        if _densenet_loaded and _densenet_model is not None and _densenet_device.type == "cpu":
+            _densenet_cpu_model = _densenet_model
+            _densenet_cpu_loaded = True
+            _densenet_cpu_error = ""
+            return True
+
         if _densenet_cpu_loaded and _densenet_cpu_model is not None:
             return True
 
@@ -289,6 +396,7 @@ def init_densenet_cpu() -> bool:
             return False
 
         try:
+            _configure_cpu_threads()
             cpu_device = torch.device("cpu")
             model = _load_densenet_checkpoint(cpu_device)
             _densenet_cpu_model = model
@@ -299,7 +407,7 @@ def init_densenet_cpu() -> bool:
         except Exception as exc:
             _densenet_cpu_model = None
             _densenet_cpu_loaded = False
-            _densenet_cpu_error = f"Failed to load CPU DenseNet-169 fallback: {exc}"
+            _densenet_cpu_error = _sanitize_status_error(f"Failed to load CPU DenseNet-169 fallback: {exc}")
             print(f"[DenseNet-169 CPU Fallback Error]: {exc}")
             return False
 
@@ -308,55 +416,93 @@ def init_yolov7() -> bool:
     """Download, verify SHA-256, and load YOLOv7 ONNX Runtime CPU session."""
     global _yolo_session, _yolo_loaded, _yolo_error
 
-    if _yolo_loaded and _yolo_session is not None:
-        return True
+    with _init_lock:
+        if _yolo_loaded and _yolo_session is not None:
+            return True
 
-    try:
-        import onnxruntime as ort
-    except ImportError:
-        _yolo_error = "onnxruntime package is not installed."
-        return False
+        try:
+            import onnxruntime as ort
+        except ImportError:
+            _yolo_error = "onnxruntime package is not installed."
+            return False
 
-    ok, err = download_and_verify_model(
-        YOLOV7_ONNX_PATH,
-        YOLOV7_MODEL_URL,
-        YOLOV7_SHA256,
-        "YOLOv7-p6 ONNX model",
-    )
-    if not ok:
-        _yolo_error = err
-        return False
-
-    try:
-        sess_opts = ort.SessionOptions()
-        sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        cpu_count = os.cpu_count() or 2
-        sess_opts.intra_op_num_threads = min(4, max(1, cpu_count))
-        sess_opts.inter_op_num_threads = 1
-
-        _yolo_session = ort.InferenceSession(
-            str(YOLOV7_ONNX_PATH),
-            sess_options=sess_opts,
-            providers=["CPUExecutionProvider"],
+        ok, err = download_and_verify_model(
+            YOLOV7_ONNX_PATH,
+            YOLOV7_MODEL_URL,
+            YOLOV7_SHA256,
+            "YOLOv7-p6 ONNX model",
         )
-        _yolo_loaded = True
-        _yolo_error = ""
-        print(f"[YOLOv7 ONNX] Loaded onto CPUExecutionProvider")
-        return True
-    except Exception as exc:
-        _yolo_session = None
-        _yolo_loaded = False
-        _yolo_error = f"Failed to load YOLOv7 ONNX Runtime session: {exc}"
-        print(f"[YOLOv7 ONNX Error]: {exc}")
-        return False
+        if not ok:
+            _yolo_error = err
+            return False
+
+        try:
+            sess_opts = ort.SessionOptions()
+            sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            cpu_count = os.cpu_count() or 2
+            sess_opts.intra_op_num_threads = min(2, max(1, cpu_count))
+            sess_opts.inter_op_num_threads = 1
+
+            _yolo_session = ort.InferenceSession(
+                str(YOLOV7_ONNX_PATH),
+                sess_options=sess_opts,
+                providers=["CPUExecutionProvider"],
+            )
+            _yolo_loaded = True
+            _yolo_error = ""
+            print("[YOLOv7 ONNX] Loaded onto CPUExecutionProvider")
+            return True
+        except Exception as exc:
+            _yolo_session = None
+            _yolo_loaded = False
+            _yolo_error = _sanitize_status_error(f"Failed to load YOLOv7 ONNX Runtime session: {exc}")
+            print(f"[YOLOv7 ONNX Error]: {exc}")
+            return False
 
 
 def initialize_models() -> Dict[str, bool]:
     """Thread-safe startup initializer called at module load."""
+    global _init_in_progress, _last_recovery_attempt_ts
     with _init_lock:
-        d_ok = init_densenet()
-        y_ok = init_yolov7()
-        return {"densenet_loaded": d_ok, "yolov7_loaded": y_ok}
+        _init_in_progress = True
+        _last_recovery_attempt_ts = time.time()
+        try:
+            d_ok = init_densenet()
+            y_ok = init_yolov7()
+            return {"densenet_loaded": d_ok, "yolov7_loaded": y_ok}
+        finally:
+            _init_in_progress = False
+
+
+def recover_missing_models(force: bool = False) -> Dict[str, bool]:
+    """
+    Safely recover models if initial startup download failed.
+    Respects cooldown and prevents concurrent duplicate downloads.
+    """
+    global _init_in_progress, _last_recovery_attempt_ts
+
+    if _densenet_loaded and _yolo_loaded:
+        return {"densenet_loaded": True, "yolov7_loaded": True}
+
+    now = time.time()
+    if not force and (now - _last_recovery_attempt_ts) < RECOVERY_COOLDOWN_S:
+        return {"densenet_loaded": _densenet_loaded, "yolov7_loaded": _yolo_loaded}
+
+    with _init_lock:
+        if _densenet_loaded and _yolo_loaded:
+            return {"densenet_loaded": True, "yolov7_loaded": True}
+        now = time.time()
+        if not force and (now - _last_recovery_attempt_ts) < RECOVERY_COOLDOWN_S:
+            return {"densenet_loaded": _densenet_loaded, "yolov7_loaded": _yolo_loaded}
+
+        _init_in_progress = True
+        _last_recovery_attempt_ts = now
+        try:
+            d_ok = init_densenet() if not _densenet_loaded else True
+            y_ok = init_yolov7() if not _yolo_loaded else True
+            return {"densenet_loaded": d_ok, "yolov7_loaded": y_ok}
+        finally:
+            _init_in_progress = False
 
 
 def get_model_status() -> Dict[str, Any]:
@@ -370,6 +516,17 @@ def get_model_status() -> Dict[str, Any]:
     d_exists = DENSENET_PATH.exists()
     y_exists = YOLOV7_ONNX_PATH.exists()
     ready = bool(_densenet_loaded or _yolo_loaded)
+    all_ready = bool(_densenet_loaded and _yolo_loaded)
+
+    if _init_in_progress:
+        health_state = "loading"
+    elif all_ready:
+        health_state = "ready"
+    elif ready:
+        health_state = "degraded"
+    else:
+        health_state = "unavailable"
+
     source_parts = []
     if _densenet_loaded:
         source_parts.append("ZeroGPU CUDA" if _densenet_device.type == "cuda" else "Server CPU")
@@ -377,15 +534,18 @@ def get_model_status() -> Dict[str, Any]:
         source_parts.append("ONNX CPU")
 
     return {
-        "status": "online" if ready else "unavailable",
+        "status": "online" if ready else ("loading" if _init_in_progress else "unavailable"),
+        "health_state": health_state,
+        "initializing": _init_in_progress,
         "server_online": True,
         "inference_ready": ready,
-        "all_models_ready": bool(_densenet_loaded and _yolo_loaded),
+        "all_models_ready": all_ready,
         "active_mode": "hf_zerogpu",
         "inference_source": " + ".join(source_parts) if source_parts else "Unavailable",
         "onnxruntime_installed": ort_ok,
         "gradcam_supported": _densenet_loaded,
         "cpu_fallback_supported": bool(d_exists or _densenet_loaded),
+        "cpu_max_concurrent": CPU_MAX_CONCURRENT,
         "supported_classes": list(YOLOV7_CLASS_NAMES.values()),
         "upload_limit_mb": MAX_UPLOAD_MB,
         "densenet": {
@@ -430,12 +590,12 @@ def validate_uploaded_image(file_path: str) -> Tuple[Image.Image, Dict[str, Any]
     ext = path.suffix.lstrip(".").lower()
     if ext not in ALLOWED_EXTENSIONS:
         raise ValueError(
-            f"Unsupported format .{ext}. Allowed formats: {', '.join(sorted(ALLOWED_EXTENSIONS))}."
+            f"Unsupported image format '.{ext or 'unknown'}'. Allowed formats: PNG, JPG, JPEG, WebP, BMP."
         )
 
     size_bytes = path.stat().st_size
     if size_bytes == 0:
-        raise ValueError("Uploaded image file contains zero bytes.")
+        raise ValueError("Uploaded image file is empty (0 bytes).")
     if size_bytes > MAX_UPLOAD_BYTES:
         raise ValueError(
             f"Uploaded image exceeds the maximum allowed size of {MAX_UPLOAD_MB} MB."
@@ -448,8 +608,19 @@ def validate_uploaded_image(file_path: str) -> Tuple[Image.Image, Dict[str, Any]
         verify_img.verify()
         pil_img = Image.open(io.BytesIO(raw))
         pil_img.load()
+        if pil_img.width < 16 or pil_img.height < 16:
+            raise ValueError(
+                f"Image resolution ({pil_img.width}x{pil_img.height}) is too small for radiograph analysis."
+            )
+        if pil_img.width > 16384 or pil_img.height > 16384:
+            raise ValueError(
+                f"Image resolution ({pil_img.width}x{pil_img.height}) exceeds maximum supported dimensions."
+            )
+        pil_img.convert("RGB")
+    except ValueError:
+        raise
     except Exception as exc:
-        raise ValueError(f"Uploaded file is not a valid image: {exc}") from exc
+        raise ValueError("Uploaded file is corrupt or not a valid radiograph image.") from exc
 
     meta = {
         "filename": path.name,
@@ -530,35 +701,39 @@ def _execute_densenet_and_gradcam(
     t_start = time.time()
     model_device = torch.device("cpu") if force_cpu else next(model.parameters()).device
     tensor = densenet_transform(rgb_img).unsqueeze(0).to(model_device)
+    try:
+        with torch.no_grad():
+            logits = model(tensor)
+            probs = torch.softmax(logits, dim=1).cpu().numpy()[0]
 
-    with torch.no_grad():
-        logits = model(tensor)
-        probs = torch.softmax(logits, dim=1).cpu().numpy()[0]
+        prob_normal = float(probs[0])
+        prob_abnormal = float(probs[1])
+        is_abnormal = bool(prob_abnormal >= 0.5)
+        target_idx = 1 if is_abnormal else 0
 
-    prob_normal = float(probs[0])
-    prob_abnormal = float(probs[1])
-    is_abnormal = bool(prob_abnormal >= 0.5)
-    target_idx = 1 if is_abnormal else 0
+        gradcam_res = generate_densenet_gradcam(model, tensor, rgb_img, target_idx)
 
-    gradcam_res = generate_densenet_gradcam(model, tensor, rgb_img, target_idx)
-
-    densenet_res = {
-        "available": True,
-        "model_name": "DenseNet-169 (Stanford MURA)",
-        "prediction": "ABNORMAL" if is_abnormal else "NORMAL",
-        "is_abnormal": is_abnormal,
-        "abnormality_probability": round(prob_abnormal, 4),
-        "normal_probability": round(prob_normal, 4),
-        "confidence": round(max(prob_normal, prob_abnormal) * 100, 2),
-        "clinical_role": "Abnormality Triage (MURA Trained)",
-        "latency_ms": round((time.time() - t_start) * 1000, 2),
-        "device_used": (
-            "cuda"
-            if (not force_cpu and torch.cuda.is_available() and model_device.type == "cuda")
-            else "cpu"
-        ),
-    }
-    return densenet_res, gradcam_res
+        densenet_res = {
+            "available": True,
+            "model_name": "DenseNet-169 (Stanford MURA)",
+            "prediction": "ABNORMAL" if is_abnormal else "NORMAL",
+            "is_abnormal": is_abnormal,
+            "abnormality_probability": round(prob_abnormal, 4),
+            "normal_probability": round(prob_normal, 4),
+            "confidence": round(max(prob_normal, prob_abnormal) * 100, 2),
+            "clinical_role": "Abnormality Triage (MURA Trained)",
+            "latency_ms": round((time.time() - t_start) * 1000, 2),
+            "device_used": (
+                "cuda"
+                if (not force_cpu and torch.cuda.is_available() and model_device.type == "cuda")
+                else "cpu"
+            ),
+        }
+        return densenet_res, gradcam_res
+    finally:
+        del tensor
+        if force_cpu:
+            gc.collect()
 
 
 def run_densenet_and_gradcam(rgb_img: Image.Image) -> Tuple[Dict[str, Any], Dict[str, Any]]:
@@ -579,7 +754,7 @@ def run_densenet_and_gradcam(rgb_img: Image.Image) -> Tuple[Dict[str, Any], Dict
 
 
 def run_densenet_cpu_fallback(rgb_img: Image.Image) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    """Run DenseNet-169 classification + Grad-CAM purely on CPU without @spaces.GPU."""
+    """Run DenseNet-169 classification + Grad-CAM purely on CPU with bounded concurrency."""
     if not init_densenet_cpu() or _densenet_cpu_model is None:
         return (
             {
@@ -592,7 +767,8 @@ def run_densenet_cpu_fallback(rgb_img: Image.Image) -> Tuple[Dict[str, Any], Dic
                 "error": "Grad-CAM unavailable because CPU DenseNet-169 fallback failed to load.",
             },
         )
-    return _execute_densenet_and_gradcam(_densenet_cpu_model, rgb_img, force_cpu=True)
+    with cpu_inference_slot():
+        return _execute_densenet_and_gradcam(_densenet_cpu_model, rgb_img, force_cpu=True)
 
 
 def letterbox(im: np.ndarray, new_shape=(640, 640), color=(114, 114, 114)):
@@ -662,9 +838,12 @@ def run_yolov7_cpu(rgb_img: Image.Image, threshold: float = DEFAULT_CONF_THRESHO
     img = np.ascontiguousarray(img).astype(np.float32) / 255.0
     img = np.expand_dims(img, axis=0)
 
-    input_name = _yolo_session.get_inputs()[0].name
-    outputs = _yolo_session.run(None, {input_name: img})
-    parsed_rows = _parse_yolo_rows(outputs[0])
+    try:
+        input_name = _yolo_session.get_inputs()[0].name
+        outputs = _yolo_session.run(None, {input_name: img})
+        parsed_rows = _parse_yolo_rows(outputs[0])
+    finally:
+        del np_img, img
 
     detections: List[Dict[str, Any]] = []
     for x1, y1, x2, y2, conf, cls_id in parsed_rows:

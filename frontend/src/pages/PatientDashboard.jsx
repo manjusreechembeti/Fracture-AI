@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import { Link } from "react-router-dom";
 import {
   UploadCloud,
@@ -12,7 +12,7 @@ import {
   Activity,
 } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
-import { getPatientReports } from "../services/analysisService";
+import { getPatientReports, getPatientReportsAsync } from "../services/analysisService";
 import { AnimatedSectionHeading } from "../components/ReactBitsText";
 import { PulseButton, StatusBadge } from "../components/UiverseComponents";
 import {
@@ -27,7 +27,17 @@ export default function PatientDashboard() {
 
   const activePatientId = user?.patientId || "PT-8821";
   const isDemoProfile = activePatientId === "PT-8821";
-  const reports = getPatientReports(activePatientId);
+  const [reports, setReports] = useState(() => getPatientReports(activePatientId));
+
+  useEffect(() => {
+    let cancelled = false;
+    getPatientReportsAsync(activePatientId).then((list) => {
+      if (!cancelled) setReports(list);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activePatientId]);
 
   const latestStudy = reports[0] || null;
   const reviewedCount = reports.filter((r) => r.reviewStatus === "Reviewed").length;

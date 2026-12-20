@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from "react";
-import { useParams, Link, useNavigate } from "react-router-dom";
+import { useParams, Link, useNavigate, useLocation } from "react-router-dom";
 import {
   Activity,
   Eye,
@@ -16,7 +16,7 @@ import {
   AlertCircle,
   Columns,
 } from "lucide-react";
-import { getAnalysisById } from "../services/analysisService";
+import { getAnalysisById, getAnalysisByIdAsync, canUserAccessStudy } from "../services/analysisService";
 import { generateAnalysisPdfReport } from "../services/pdfReportService";
 import { useAuth, getDashboardRouteForRole } from "../context/AuthContext";
 import { PulseButton, StatusBadge, Toast } from "../components/UiverseComponents";
@@ -52,9 +52,15 @@ function computeBoxStyle(det, imageMeta) {
 export default function Results() {
   const { analysisId } = useParams();
   const navigate = useNavigate();
+  const location = useLocation();
   const { user } = useAuth();
 
-  const [study, setStudy] = useState(() => getAnalysisById(analysisId));
+  const initialSyncStudy = getAnalysisById(analysisId);
+  const [study, setStudy] = useState(() =>
+    initialSyncStudy && canUserAccessStudy(user, initialSyncStudy) ? initialSyncStudy : null
+  );
+  const [isLoadingStudy, setIsLoadingStudy] = useState(true);
+  const [accessDenied, setAccessDenied] = useState(false);
   const [showBoundingBoxes, setShowBoundingBoxes] = useState(true);
   const [yoloViewMode, setYoloViewMode] = useState("side-by-side"); // 'side-by-side' | 'overlay'
   const [gradcamOpacity, setGradcamOpacity] = useState(0.55);
@@ -66,15 +72,35 @@ export default function Results() {
   const dashboardHome = getDashboardRouteForRole(user?.role);
 
   useEffect(() => {
-    const record = getAnalysisById(analysisId);
-    if (!record) {
-      const timer = setTimeout(() => navigate(dashboardHome), 1500);
-      return () => clearTimeout(timer);
-    }
-    setStudy(record);
-  }, [analysisId, navigate, dashboardHome]);
+    let cancelled = false;
+    let redirectTimer = null;
 
-  if (!study) {
+    setIsLoadingStudy(true);
+    setAccessDenied(false);
+    getAnalysisByIdAsync(analysisId).then((record) => {
+      if (cancelled) return;
+      setIsLoadingStudy(false);
+      if (!record) {
+        setStudy(null);
+        redirectTimer = setTimeout(() => navigate(dashboardHome), 1500);
+        return;
+      }
+      if (!canUserAccessStudy(user, record)) {
+        setStudy(null);
+        setAccessDenied(true);
+        redirectTimer = setTimeout(() => navigate(dashboardHome), 1500);
+        return;
+      }
+      setStudy(record);
+    });
+
+    return () => {
+      cancelled = true;
+      if (redirectTimer) clearTimeout(redirectTimer);
+    };
+  }, [analysisId, navigate, dashboardHome, user]);
+
+  if (isLoadingStudy && !study) {
     return (
       <div className="min-h-[50vh] flex flex-col items-center justify-center space-y-3">
         <div className="w-10 h-10 rounded-xl bg-[#178582]/15 border border-[#BFA181]/40 flex items-center justify-center text-[#178582]">
@@ -86,6 +112,21 @@ export default function Results() {
       </div>
     );
   }
+
+  if (!study) {
+    return (
+      <div className="min-h-[50vh] flex flex-col items-center justify-center space-y-3 text-center px-4">
+        <AlertCircle className="w-8 h-8 text-[#D97706]" />
+        <p className="text-xs text-[var(--text-secondary)] font-mono">
+          {accessDenied
+            ? "Access restricted: Patients can only view studies assigned to their own Patient ID. Returning to portal..."
+            : "Study record not found. Returning to dashboard..."}
+        </p>
+      </div>
+    );
+  }
+
+  const persistenceError = study?._persistenceError || location.state?.persistenceError || null;
 
   const { predictions } = study;
   const densenet = predictions?.densenet169;
@@ -216,6 +257,31 @@ export default function Results() {
       </div>
 
       <MedicalDisclaimerBanner />
+
+      {persistenceError && (
+        <div
+          role="alert"
+          className="p-4 rounded-2xl bg-[#DC2626]/10 border border-[#DC2626]/35 text-[#DC2626] text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+        >
+          <div className="flex items-start gap-3">
+            <AlertCircle className="w-5 h-5 shrink-0 mt-0.5" />
+            <div>
+              <span className="font-bold block">Storage Persistence Error</span>
+              <span>{persistenceError}</span>
+            </div>
+          </div>
+          <PulseButton
+            variant="gold"
+            size="sm"
+            onClick={handleDownloadPdf}
+            disabled={isExportingPdf}
+            className="shrink-0"
+          >
+            <Download className="w-4 h-4" />
+            <span>{isExportingPdf ? "Generating PDF..." : "Download PDF Now"}</span>
+          </PulseButton>
+        </div>
+      )}
 
       {/* Clinical Synthesis Banner */}
       <div
@@ -389,8 +455,10 @@ export default function Results() {
 
             {/* YOLOv7 Detections List or Unavailable/Empty State */}
             <div className="pt-2 border-t border-[var(--border-subtle)] space-y-2">
-              <div className="flex items-center justify-between text-[11px] font-mono text-[var(--text-muted)]">
-                <span>{yolov7?.modelName || "YOLOv7 Localization"}</span>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-[var(--text-muted)]">
+                <span>
+                  {yolov7?.modelName || "YOLOv7 Localization"} &bull; Candidate Localization (Requires Clinician Review)
+                </span>
                 {yolov7?.confidenceThreshold != null && (
                   <span>τ = {Math.round(yolov7.confidenceThreshold * 100)}%</span>
                 )}
@@ -518,6 +586,9 @@ export default function Results() {
                         }`}
                     >
                       {yolov7.predictedClass}
+                    </span>
+                    <span className="text-[10px] font-mono text-[var(--text-muted)] block">
+                      Candidate Localization (Requires Clinician Review)
                     </span>
                     <div className="text-xs font-mono text-[var(--text-secondary)] pt-2 border-t border-[var(--border-subtle)] flex justify-between">
                       <span>Detections: {yolov7.detectionsCount}</span>
@@ -716,7 +787,7 @@ export default function Results() {
               </span>
               <p className="text-[var(--text-secondary)]">
                 {gradcam?.error ||
-                  "Grad-CAM heatmaps require a live DenseNet-169 PyTorch forward/backward pass through Colab GPU Mode B or local checkpoint weights."}
+                  "Grad-CAM heatmaps require a live DenseNet-169 PyTorch forward/backward pass through Hugging Face ZeroGPU, Server CPU fallback, or local checkpoint weights."}
               </p>
             </div>
           </div>

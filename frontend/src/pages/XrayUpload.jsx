@@ -25,26 +25,54 @@ export default function XrayUpload() {
   const navigate = useNavigate();
   const { user } = useAuth();
   const fileInputRef = useRef(null);
+  const submittingRef = useRef(false);
+  const activeReaderRef = useRef(null);
+  const objectUrlRef = useRef(null);
 
   const [selectedFile, setSelectedFile] = useState(null);
+  const [previewObjectUrl, setPreviewObjectUrl] = useState(null);
   const [previewUrl, setPreviewUrl] = useState(null);
   const [fileSizeKb, setFileSizeKb] = useState(0);
+  const isPatientRole = user?.role === "Patient";
+  const lockedPatientId = user?.patientId || "PT-8821";
   const [anatomicalRegion, setAnatomicalRegion] = useState("Wrist (XR_WRIST)");
   const [patientIdInput, setPatientIdInput] = useState(
-    user?.role === "Patient" ? user?.patientId || "PT-8821" : "PT-9420"
+    isPatientRole ? lockedPatientId : "PT-9420"
   );
   const [patientNameInput, setPatientNameInput] = useState(
-    user?.role === "Patient" ? user?.name || "Patient" : "Clinical Study"
+    isPatientRole ? user?.name || "Patient" : "Clinical Study"
   );
   const [detectionThreshold, setDetectionThreshold] = useState(0.2);
   const [isDragging, setIsDragging] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
+  const [isReadingPreview, setIsReadingPreview] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
   const [backendStatus, setBackendStatus] = useState(null);
 
+  const revokePreviewObjectUrl = () => {
+    if (objectUrlRef.current) {
+      try {
+        URL.revokeObjectURL(objectUrlRef.current);
+      } catch {
+        // Ignore revoke errors
+      }
+      objectUrlRef.current = null;
+    }
+  };
+
   useEffect(() => {
     checkBackendHealth().then(setBackendStatus);
+    return () => {
+      submittingRef.current = false;
+      try {
+        activeReaderRef.current?.abort();
+      } catch {
+        // Ignore cleanup abort errors
+      }
+      activeReaderRef.current = null;
+      revokePreviewObjectUrl();
+    };
   }, []);
 
   const anatomicalRegions = [
@@ -58,15 +86,34 @@ export default function XrayUpload() {
   ];
 
   const handleFileSelection = (file) => {
+    if (submittingRef.current || isSubmitting) return;
     setErrorMessage("");
     if (!file) return;
 
     const validExtensions = ["png", "jpg", "jpeg", "webp", "bmp"];
+    const validMimeTypes = ["image/png", "image/jpeg", "image/jpg", "image/webp", "image/bmp"];
+    const heicMimeTypes = ["image/heic", "image/heif", "image/heic-sequence", "image/heif-sequence"];
     const ext = file.name.includes(".") ? file.name.split(".").pop().toLowerCase() : "";
-    if (!validExtensions.includes(ext)) {
+    const mime = (file.type || "").toLowerCase();
+
+    if (ext === "heic" || ext === "heif" || heicMimeTypes.includes(mime)) {
       setErrorMessage(
-        `Unsupported format ".${ext}". Supported formats: PNG, JPG, JPEG, WebP, BMP.`
+        "HEIC/HEIF photos (common on iOS/Android cameras) are not supported directly. Please select or export a PNG, JPG/JPEG, WebP, or BMP radiograph without re-encoding inside the app."
       );
+      return;
+    }
+
+    const isAllowedExt = validExtensions.includes(ext);
+    const isAllowedMimeFallback = !ext && validMimeTypes.includes(mime);
+    if (!isAllowedExt && !isAllowedMimeFallback) {
+      setErrorMessage(
+        `Unsupported format ".${ext || mime || "unknown"}". Supported formats: PNG, JPG, JPEG, WebP, BMP.`
+      );
+      return;
+    }
+
+    if (file.size === 0) {
+      setErrorMessage("Selected file is empty (0 bytes). Please select a valid radiograph image.");
       return;
     }
 
@@ -78,24 +125,97 @@ export default function XrayUpload() {
       return;
     }
 
+    if (activeReaderRef.current) {
+      try {
+        activeReaderRef.current.abort();
+      } catch {
+        // Ignore previous reader abort errors
+      }
+    }
+    revokePreviewObjectUrl();
+
+    let nextObjectUrl = null;
+    try {
+      if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+        nextObjectUrl = URL.createObjectURL(file);
+        objectUrlRef.current = nextObjectUrl;
+      }
+    } catch {
+      nextObjectUrl = null;
+    }
+
     setSelectedFile(file);
+    setPreviewObjectUrl(nextObjectUrl);
+    setPreviewUrl(null);
     setFileSizeKb(Math.max(1, Math.round(file.size / 1024)));
+    setIsReadingPreview(true);
 
     const reader = new FileReader();
-    reader.onload = () => setPreviewUrl(reader.result);
-    reader.readAsDataURL(file);
+    activeReaderRef.current = reader;
+
+    reader.onload = () => {
+      if (activeReaderRef.current !== reader) return;
+      activeReaderRef.current = null;
+      setPreviewUrl(reader.result);
+      setIsReadingPreview(false);
+    };
+
+    reader.onerror = () => {
+      if (activeReaderRef.current !== reader) return;
+      activeReaderRef.current = null;
+      revokePreviewObjectUrl();
+      setIsReadingPreview(false);
+      setSelectedFile(null);
+      setPreviewObjectUrl(null);
+      setPreviewUrl(null);
+      setFileSizeKb(0);
+      if (fileInputRef.current) fileInputRef.current.value = "";
+      setErrorMessage("Could not read the selected radiograph file from disk. Please choose another file.");
+    };
+
+    reader.onabort = () => {
+      if (activeReaderRef.current !== reader) return;
+      activeReaderRef.current = null;
+      setIsReadingPreview(false);
+    };
+
+    try {
+      reader.readAsDataURL(file);
+    } catch {
+      activeReaderRef.current = null;
+      revokePreviewObjectUrl();
+      setIsReadingPreview(false);
+      setSelectedFile(null);
+      setPreviewObjectUrl(null);
+      setPreviewUrl(null);
+      setFileSizeKb(0);
+      setErrorMessage("Unable to preview the selected file.");
+    }
   };
 
   const handleDrop = (e) => {
     e.preventDefault();
     setIsDragging(false);
+    if (submittingRef.current || isSubmitting) return;
     if (e.dataTransfer.files && e.dataTransfer.files[0]) {
       handleFileSelection(e.dataTransfer.files[0]);
     }
   };
 
   const handleClearImage = () => {
+    if (submittingRef.current || isSubmitting) return;
+    if (activeReaderRef.current) {
+      try {
+        activeReaderRef.current.abort();
+      } catch {
+        // Ignore abort errors on clear
+      }
+      activeReaderRef.current = null;
+    }
+    revokePreviewObjectUrl();
+    setIsReadingPreview(false);
     setSelectedFile(null);
+    setPreviewObjectUrl(null);
     setPreviewUrl(null);
     setFileSizeKb(0);
     setErrorMessage("");
@@ -105,6 +225,7 @@ export default function XrayUpload() {
 
   const handleSubmitAnalysis = async (e) => {
     e.preventDefault();
+    if (submittingRef.current) return;
     setErrorMessage("");
 
     if (!selectedFile) {
@@ -112,6 +233,12 @@ export default function XrayUpload() {
       return;
     }
 
+    if (isReadingPreview) {
+      setErrorMessage("Radiograph preview is still loading. Please wait a moment and try again.");
+      return;
+    }
+
+    submittingRef.current = true;
     setIsSubmitting(true);
     setUploadProgress(0);
 
@@ -120,19 +247,23 @@ export default function XrayUpload() {
         file: selectedFile,
         previewUrl,
         anatomicalRegion,
-        patientId: patientIdInput.trim() || "PT-9420",
+        patientId: isPatientRole ? lockedPatientId : patientIdInput.trim() || "PT-9420",
         patientName: patientNameInput.trim() || "Clinical Study",
         threshold: detectionThreshold,
         onUploadProgress: setUploadProgress,
       });
 
-      navigate(`/analysis/${record.id}`);
+      navigate(`/analysis/${record.id}`, {
+        state: record._persistenceError ? { persistenceError: record._persistenceError } : undefined,
+      });
     } catch (err) {
       setErrorMessage(
         err?.message || "AI inference service unavailable. Please try again later."
       );
-      setIsSubmitting(false);
       setUploadProgress(0);
+    } finally {
+      submittingRef.current = false;
+      setIsSubmitting(false);
     }
   };
 
@@ -151,22 +282,21 @@ export default function XrayUpload() {
         <div className="flex items-center gap-2.5 shrink-0">
           <div className="px-3 py-1.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-xs font-mono flex items-center gap-2">
             <span
-              className={`w-2 h-2 rounded-full ${
-                allModelsReady
-                  ? "bg-[#178582]"
-                  : isInferenceReady
+              className={`w-2 h-2 rounded-full ${allModelsReady
+                ? "bg-[#178582]"
+                : isInferenceReady
                   ? "bg-[#BFA181]"
                   : "bg-[#D97706]"
-              }`}
+                }`}
             />
             <span className="text-[var(--text-primary)]">
               {allModelsReady
                 ? `${backendStatus.inference_source || "Server"} • Both Models Ready`
                 : isInferenceReady
-                ? `${backendStatus.inference_source || "Server"} • Partial Model Ready`
-                : backendStatus?.server_online
-                ? "AI Models Unavailable"
-                : "Backend Offline"}
+                  ? `${backendStatus.inference_source || "Server"} • Partial Model Ready`
+                  : backendStatus?.server_online
+                    ? "AI Models Unavailable"
+                    : "Backend Offline"}
             </span>
           </div>
           <Link to="/settings">
@@ -191,17 +321,17 @@ export default function XrayUpload() {
               <p className="text-[var(--text-secondary)]">
                 {!backendStatus.server_online
                   ? backendStatus.message ||
-                    "Backend server is unreachable or starting up. Predictions are never fabricated."
+                  "Backend server is unreachable or starting up. Predictions are never fabricated."
                   : [
-                      backendStatus.densenet?.loaded
-                        ? null
-                        : backendStatus.densenet?.error || "DenseNet-169 checkpoint not loaded.",
-                      backendStatus.yolov7_onnx?.loaded
-                        ? null
-                        : backendStatus.yolov7_onnx?.error || "YOLOv7 ONNX model not loaded.",
-                    ]
-                      .filter(Boolean)
-                      .join(" ")}
+                    backendStatus.densenet?.loaded
+                      ? null
+                      : backendStatus.densenet?.error || "DenseNet-169 checkpoint not loaded.",
+                    backendStatus.yolov7_onnx?.loaded
+                      ? null
+                      : backendStatus.yolov7_onnx?.error || "YOLOv7 ONNX model not loaded.",
+                  ]
+                    .filter(Boolean)
+                    .join(" ")}
               </p>
             </div>
           </div>
@@ -238,12 +368,12 @@ export default function XrayUpload() {
             <input
               ref={fileInputRef}
               type="file"
-              accept=".png,.jpg,.jpeg,.webp,.bmp,image/png,image/jpeg,image/webp,image/bmp"
+              accept="image/png,image/jpeg,image/webp,image/bmp,.png,.jpg,.jpeg,.webp,.bmp"
               onChange={(e) => handleFileSelection(e.target.files?.[0])}
               className="hidden"
             />
 
-            {!previewUrl ? (
+            {!selectedFile ? (
               <div
                 onDragOver={(e) => {
                   e.preventDefault();
@@ -257,11 +387,10 @@ export default function XrayUpload() {
                 onKeyDown={(e) => {
                   if (e.key === "Enter" || e.key === " ") fileInputRef.current?.click();
                 }}
-                className={`fracture-card relative border-2 border-dashed rounded-3xl p-8 sm:p-12 text-center cursor-pointer transition-all duration-250 flex flex-col items-center justify-center min-h-[340px] ${
-                  isDragging
-                    ? "border-[#178582] bg-[#178582]/10"
-                    : "border-[var(--border-gold)] hover:border-[#178582]"
-                }`}
+                className={`fracture-card relative border-2 border-dashed rounded-3xl p-8 sm:p-12 text-center cursor-pointer transition-all duration-250 flex flex-col items-center justify-center min-h-[340px] ${isDragging
+                  ? "border-[#178582] bg-[#178582]/10"
+                  : "border-[var(--border-gold)] hover:border-[#178582]"
+                  }`}
               >
                 <div className="w-16 h-16 rounded-2xl bg-[#178582]/14 border border-[#BFA181]/35 text-[#178582] flex items-center justify-center mb-4">
                   <UploadCloud className="w-8 h-8" />
@@ -283,11 +412,15 @@ export default function XrayUpload() {
             ) : (
               <div className="fracture-card rounded-3xl p-4 sm:p-5 space-y-4">
                 <div className="relative rounded-2xl overflow-hidden bg-[#0A1828] flex items-center justify-center min-h-[300px] max-h-[380px]">
-                  <img
-                    src={previewUrl}
-                    alt="Uploaded Radiograph Preview"
-                    className="object-contain w-full max-h-[380px]"
-                  />
+                  {(previewObjectUrl || previewUrl) ? (
+                    <img
+                      src={previewObjectUrl || previewUrl}
+                      alt="Uploaded Radiograph Preview"
+                      className="object-contain w-full max-h-[380px]"
+                    />
+                  ) : (
+                    <RadarLoader message="Generating Radiograph Preview..." />
+                  )}
 
                   {isSubmitting && (
                     <div className="absolute inset-0 bg-[#0A1828]/85 backdrop-blur-sm flex flex-col items-center justify-center p-4">
@@ -305,7 +438,7 @@ export default function XrayUpload() {
                     <button
                       type="button"
                       onClick={handleClearImage}
-                      className="absolute top-3 right-3 p-2 rounded-full bg-[#0A1828]/80 hover:bg-[#DC2626] text-white transition-colors cursor-pointer"
+                      className="absolute top-3 right-3 min-w-[44px] min-h-[44px] p-2.5 rounded-full bg-[#0A1828]/80 hover:bg-[#DC2626] text-white transition-colors cursor-pointer flex items-center justify-center"
                       aria-label="Remove image"
                     >
                       <X className="w-4 h-4" />
@@ -329,7 +462,7 @@ export default function XrayUpload() {
                       type="button"
                       disabled={isSubmitting}
                       onClick={() => fileInputRef.current?.click()}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--border-subtle)] text-xs font-semibold text-[var(--text-primary)] hover:border-[#178582] cursor-pointer disabled:opacity-50"
+                      className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 rounded-lg border border-[var(--border-subtle)] text-xs font-semibold text-[var(--text-primary)] hover:border-[#178582] cursor-pointer disabled:opacity-50"
                     >
                       <RefreshCw className="w-3.5 h-3.5 text-[#178582]" />
                       <span>Replace</span>
@@ -338,7 +471,7 @@ export default function XrayUpload() {
                       type="button"
                       disabled={isSubmitting}
                       onClick={handleClearImage}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#DC2626]/35 text-xs font-semibold text-[#DC2626] hover:bg-[#DC2626]/10 cursor-pointer disabled:opacity-50"
+                      className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 py-2 rounded-lg border border-[#DC2626]/35 text-xs font-semibold text-[#DC2626] hover:bg-[#DC2626]/10 cursor-pointer disabled:opacity-50"
                     >
                       <X className="w-3.5 h-3.5" />
                       <span>Remove</span>
@@ -353,7 +486,11 @@ export default function XrayUpload() {
                 Or inspect stored Stanford MURA reference studies:
               </span>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                {INITIAL_RESEARCH_ANALYSES.map((sample) => (
+                {INITIAL_RESEARCH_ANALYSES.filter(
+                  (sample) =>
+                    !isPatientRole ||
+                    (sample.patientId || "").toLowerCase() === lockedPatientId.toLowerCase()
+                ).map((sample) => (
                   <Link
                     key={sample.id}
                     to={`/results/${sample.id}`}
@@ -382,11 +519,10 @@ export default function XrayUpload() {
                   return (
                     <label
                       key={region.id}
-                      className={`flex items-start gap-3 p-2.5 rounded-xl border cursor-pointer transition-all ${
-                        selected
-                          ? "bg-[#178582]/12 border-[#178582] text-[var(--text-primary)]"
-                          : "bg-[var(--bg-surface-alt)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:border-[#BFA181]/60"
-                      }`}
+                      className={`flex items-start gap-3 p-2.5 rounded-xl border cursor-pointer transition-all ${selected
+                        ? "bg-[#178582]/12 border-[#178582] text-[var(--text-primary)]"
+                        : "bg-[var(--bg-surface-alt)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:border-[#BFA181]/60"
+                        }`}
                     >
                       <input
                         type="radio"
@@ -418,8 +554,17 @@ export default function XrayUpload() {
                 label="Patient Reference ID"
                 id="studyPatientId"
                 type="text"
-                value={patientIdInput}
-                onChange={(e) => setPatientIdInput(e.target.value)}
+                value={isPatientRole ? lockedPatientId : patientIdInput}
+                onChange={(e) => {
+                  if (!isPatientRole) setPatientIdInput(e.target.value);
+                }}
+                readOnly={isPatientRole}
+                disabled={isPatientRole}
+                hint={
+                  isPatientRole
+                    ? "Locked to your authenticated Patient Portal ID."
+                    : undefined
+                }
                 placeholder="e.g. PT-9420"
               />
 
@@ -459,7 +604,7 @@ export default function XrayUpload() {
 
             <PulseButton
               type="submit"
-              disabled={isSubmitting || !selectedFile}
+              disabled={isSubmitting || isReadingPreview || !selectedFile}
               variant="primary"
               size="lg"
               className="w-full py-3.5"
