@@ -485,8 +485,23 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
   }
 }
 
+export const HEALTH_RETRY_DELAYS_MS = [2000, 6000];
+
 function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export function isTemporaryBackendStatus(status) {
+  return status === 502 || status === 503 || status === 504;
+}
+
+export function isBackendModelsLoading(statusObj) {
+  if (!statusObj || typeof statusObj !== "object") return false;
+  return (
+    statusObj.health_state === "loading" ||
+    statusObj.status === "loading" ||
+    Boolean(statusObj.initializing)
+  );
 }
 
 function createHttpError(message, status, isTransient = false) {
@@ -499,7 +514,7 @@ function createHttpError(message, status, isTransient = false) {
 function isTransientHealthError(err) {
   if (!err) return false;
   if (err.isTransient) return true;
-  if (err.httpStatus === 502 || err.httpStatus === 503) return true;
+  if (isTemporaryBackendStatus(err.httpStatus)) return true;
   if (err.name === "AbortError" || err.name === "TypeError") return true;
   const msg = String(err.message || "").toLowerCase();
   return msg.includes("failed to fetch") || msg.includes("network") || msg.includes("timed out");
@@ -511,7 +526,10 @@ function isValidHealthStatus(payload) {
       typeof payload === "object" &&
       !Array.isArray(payload) &&
       typeof payload.server_online === "boolean" &&
-      (payload.status === "online" || typeof payload.inference_ready === "boolean")
+      (payload.status === "online" ||
+        payload.status === "loading" ||
+        typeof payload.health_state === "string" ||
+        typeof payload.inference_ready === "boolean")
   );
 }
 
@@ -530,7 +548,7 @@ async function fetchHealthOnce(baseUrl) {
       throw createHttpError(
         `Health probe returned HTTP ${postRes.status}.`,
         postRes.status,
-        postRes.status === 502 || postRes.status === 503
+        isTemporaryBackendStatus(postRes.status)
       );
     }
     const { event_id: eventId } = await postRes.json();
@@ -547,7 +565,7 @@ async function fetchHealthOnce(baseUrl) {
       throw createHttpError(
         `Health status stream returned HTTP ${sseRes.status}.`,
         sseRes.status,
-        sseRes.status === 502 || sseRes.status === 503
+        isTemporaryBackendStatus(sseRes.status)
       );
     }
     const outputs = parseGradioSse(await sseRes.text());
@@ -563,7 +581,7 @@ async function fetchHealthOnce(baseUrl) {
     throw createHttpError(
       `Health probe returned HTTP ${res.status}.`,
       res.status,
-      res.status === 502 || res.status === 503
+      isTemporaryBackendStatus(res.status)
     );
   }
   const statusObj = await res.json();
@@ -573,33 +591,47 @@ async function fetchHealthOnce(baseUrl) {
   return statusObj;
 }
 
-export async function checkBackendHealth(baseUrl = API_BASE_URL) {
+export async function checkBackendHealth(
+  baseUrl = API_BASE_URL,
+  { retryDelays = HEALTH_RETRY_DELAYS_MS } = {}
+) {
   let lastError = null;
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  const delays = Array.isArray(retryDelays) ? retryDelays : HEALTH_RETRY_DELAYS_MS;
+  for (let attempt = 0; attempt <= delays.length; attempt += 1) {
     try {
       return await fetchHealthOnce(baseUrl);
     } catch (err) {
       lastError = err;
-      if (attempt === 0 && isTransientHealthError(err)) {
-        await delay(2000);
+      if (attempt < delays.length && isTransientHealthError(err)) {
+        await delay(delays[attempt]);
         continue;
       }
       break;
     }
   }
 
-  const isRestarting = lastError?.httpStatus === 502 || lastError?.httpStatus === 503;
+  const isTemporaryGatewayError = isTemporaryBackendStatus(lastError?.httpStatus);
+  const isWakingUp = isTemporaryGatewayError || isTransientHealthError(lastError);
   return {
     status: "offline",
+    health_state: isTemporaryGatewayError ? "waking" : "offline",
     server_online: false,
     inference_ready: false,
     all_models_ready: false,
+    is_waking_up: isWakingUp,
     active_mode: "offline",
     inference_source: "Unavailable",
-    mode_label: isRestarting ? "Inference Space Restarting" : "Inference API Unreachable",
-    message: isRestarting
-      ? `AI inference Space is restarting or warming up (HTTP ${lastError.httpStatus}). Please try again shortly.`
-      : "Backend inference server is unreachable or still starting up. Please try again shortly.",
+    mode_label: isTemporaryGatewayError
+      ? "Inference Space Waking Up"
+      : isWakingUp
+      ? "Space Waking or Unreachable"
+      : "Inference API Unavailable",
+    message: isTemporaryGatewayError
+      ? `Hugging Face inference Space is waking up from sleep or restarting (HTTP ${lastError.httpStatus}). Free Spaces sleep after inactivity and typically take 30–60 seconds to initialize.`
+      : isWakingUp
+      ? "Could not reach the AI inference Space yet. If it was sleeping due to inactivity, waking up can take 30–60 seconds."
+      : lastError?.message ||
+        "Backend inference server is unavailable or still starting up. Please try again shortly.",
   };
 }
 
@@ -805,11 +837,11 @@ function uploadFileWithXhr(url, fieldName, file, onProgress) {
           );
           return;
         }
-        if (xhr.status === 502 || xhr.status === 503) {
+        if (isTemporaryBackendStatus(xhr.status)) {
           reject(
             new Error(
               parsedMsg ||
-                `AI inference server is restarting or temporarily unavailable during upload (HTTP ${xhr.status}). Please retry in a few seconds.`
+                `AI inference Space is waking up or temporarily unavailable during upload (HTTP ${xhr.status}). Please retry in a few seconds.`
             )
           );
           return;

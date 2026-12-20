@@ -1,9 +1,13 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import { Link, useNavigate, useLocation } from "react-router-dom";
 import { Menu, Bell, User, Calendar, LogOut, Settings as SettingsIcon } from "lucide-react";
 import { useAuth } from "../../context/AuthContext";
 import { useTheme } from "../../context/ThemeContext";
-import { checkBackendHealth, getStoredAnalysesAsync } from "../../services/analysisService";
+import {
+  checkBackendHealth,
+  isBackendModelsLoading,
+  getStoredAnalysesAsync,
+} from "../../services/analysisService";
 import { UiverseThemeToggle } from "../UiverseComponents";
 import { DropdownMenu } from "../ui/DashboardKit";
 
@@ -28,20 +32,60 @@ export default function Header({ onToggleMobileMenu }) {
     })
   );
 
+  const latestBackendRef = useRef(backendStatus);
+
   useEffect(() => {
     let mounted = true;
+    let timerId = null;
+    let inFlight = false;
+
+    const scheduleNext = (statusObj) => {
+      if (!mounted) return;
+      if (timerId) clearTimeout(timerId);
+      const loading = isBackendModelsLoading(statusObj);
+      const delayMs = loading ? 6000 : statusObj?.all_models_ready ? 60000 : 12000;
+      timerId = setTimeout(checkHealth, delayMs);
+    };
 
     async function checkHealth() {
-      if (typeof document !== "undefined" && document.hidden) return;
-      const res = await checkBackendHealth();
-      if (mounted) setBackendStatus(res);
+      if (!mounted || inFlight) return;
+      if (typeof document !== "undefined" && document.hidden) {
+        scheduleNext(latestBackendRef.current);
+        return;
+      }
+      inFlight = true;
+      try {
+        const res = await checkBackendHealth();
+        if (!mounted) return;
+        latestBackendRef.current = res;
+        setBackendStatus(res);
+        scheduleNext(res);
+      } finally {
+        inFlight = false;
+      }
     }
 
+    const handleVisibilityChange = () => {
+      if (
+        typeof document !== "undefined" &&
+        !document.hidden &&
+        !latestBackendRef.current?.all_models_ready
+      ) {
+        checkHealth();
+      }
+    };
+
     checkHealth();
-    const interval = setInterval(checkHealth, 60000);
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", handleVisibilityChange);
+    }
+
     return () => {
       mounted = false;
-      clearInterval(interval);
+      if (timerId) clearTimeout(timerId);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", handleVisibilityChange);
+      }
     };
   }, []);
 
@@ -133,14 +177,24 @@ export default function Header({ onToggleMobileMenu }) {
           >
             <span
               className={`w-2 h-2 rounded-full ${
-                backendStatus.inference_ready ? "bg-[#178582]" : "bg-[#D97706]"
+                backendStatus.inference_ready
+                  ? "bg-[#178582]"
+                  : isBackendModelsLoading(backendStatus)
+                  ? "bg-[#178582] animate-pulse"
+                  : "bg-[#D97706]"
               }`}
             />
             <span className="text-[var(--text-primary)] text-[11px]">
-              {backendStatus.inference_ready
+              {backendStatus.status === "checking"
+                ? "Checking AI..."
+                : backendStatus.inference_ready
                 ? `${backendStatus.inference_source || "AI"} Ready`
+                : isBackendModelsLoading(backendStatus)
+                ? "Models Initializing"
                 : backendStatus.server_online
                 ? "AI Unavailable"
+                : backendStatus.is_waking_up
+                ? "Space Waking..."
                 : "API Offline"}
             </span>
           </Link>

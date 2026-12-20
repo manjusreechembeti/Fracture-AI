@@ -3,6 +3,7 @@ import { Cpu, Sun, Moon, Database, RefreshCw, CheckCircle2, AlertCircle } from "
 import { useTheme } from "../context/ThemeContext";
 import {
   checkBackendHealth,
+  isBackendModelsLoading,
   resetAnalysesStorageAsync,
   clearAnalysesStorageAsync,
 } from "../services/analysisService";
@@ -60,6 +61,7 @@ export default function Settings() {
     }
   };
 
+  const isModelsLoading = isBackendModelsLoading(backendHealth);
   const densenet = backendHealth?.densenet;
   const yolo = backendHealth?.yolov7_onnx;
 
@@ -163,6 +165,8 @@ export default function Settings() {
                   className={`w-2.5 h-2.5 rounded-full ${
                     backendHealth.all_models_ready
                       ? "bg-[#178582]"
+                      : isModelsLoading
+                      ? "bg-[#178582] animate-pulse"
                       : backendHealth.inference_ready
                       ? "bg-[#BFA181]"
                       : "bg-[#D97706]"
@@ -172,14 +176,21 @@ export default function Settings() {
                   <span className="font-bold text-[var(--text-primary)] block">
                     {backendHealth.all_models_ready
                       ? `All Models Loaded (${backendHealth.inference_source || "Server CPU"})`
+                      : isModelsLoading
+                      ? "Models Initializing — Loading DenseNet-169 & YOLOv7"
                       : backendHealth.inference_ready
                       ? `Partial Inference Ready (${backendHealth.inference_source || "Server CPU"})`
                       : backendHealth.server_online
-                      ? "API Server Online — AI Checkpoints Unavailable"
+                      ? "AI Models Unavailable — Checkpoints Not Loaded"
+                      : backendHealth.is_waking_up
+                      ? "Hugging Face Space Waking Up"
                       : "Inference Backend Unreachable"}
                   </span>
                   <span className="text-[11px] text-[var(--text-muted)] font-mono">
-                    {backendHealth.server_online
+                    {isModelsLoading
+                      ? backendHealth.message ||
+                        "Downloading and verifying DenseNet-169 & YOLOv7 checkpoints..."
+                      : backendHealth.server_online
                       ? `Max upload ${backendHealth.upload_limit_mb || 10} MB • Grad-CAM: ${
                           backendHealth.gradcam_supported ? "Supported" : "Unavailable"
                         }`

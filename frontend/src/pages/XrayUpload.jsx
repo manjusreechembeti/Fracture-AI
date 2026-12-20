@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from "react";
+import React, { useState, useRef, useEffect, useCallback } from "react";
 import { useNavigate, Link } from "react-router-dom";
 import {
   UploadCloud,
@@ -15,6 +15,7 @@ import { useAuth } from "../context/AuthContext";
 import {
   runXrayAnalysis,
   checkBackendHealth,
+  isBackendModelsLoading,
   INITIAL_RESEARCH_ANALYSES,
 } from "../services/analysisService";
 import { AnimatedSectionHeading } from "../components/ReactBitsText";
@@ -49,6 +50,9 @@ export default function XrayUpload() {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
   const [backendStatus, setBackendStatus] = useState(null);
+  const [isCheckingHealth, setIsCheckingHealth] = useState(false);
+  const healthCheckInFlightRef = useRef(false);
+  const isMountedRef = useRef(true);
 
   const revokePreviewObjectUrl = () => {
     if (objectUrlRef.current) {
@@ -61,9 +65,24 @@ export default function XrayUpload() {
     }
   };
 
+  const refreshBackendHealth = useCallback(async () => {
+    if (healthCheckInFlightRef.current) return;
+    healthCheckInFlightRef.current = true;
+    if (isMountedRef.current) setIsCheckingHealth(true);
+    try {
+      const status = await checkBackendHealth();
+      if (isMountedRef.current) setBackendStatus(status);
+    } finally {
+      healthCheckInFlightRef.current = false;
+      if (isMountedRef.current) setIsCheckingHealth(false);
+    }
+  }, []);
+
   useEffect(() => {
-    checkBackendHealth().then(setBackendStatus);
+    isMountedRef.current = true;
+    refreshBackendHealth();
     return () => {
+      isMountedRef.current = false;
       submittingRef.current = false;
       try {
         activeReaderRef.current?.abort();
@@ -73,7 +92,7 @@ export default function XrayUpload() {
       activeReaderRef.current = null;
       revokePreviewObjectUrl();
     };
-  }, []);
+  }, [refreshBackendHealth]);
 
   const anatomicalRegions = [
     { id: "XR_WRIST", name: "Wrist (XR_WRIST)", description: "Distal radius/ulna, carpal bones" },
@@ -269,6 +288,36 @@ export default function XrayUpload() {
 
   const isInferenceReady = Boolean(backendStatus?.inference_ready);
   const allModelsReady = Boolean(backendStatus?.all_models_ready);
+  const isModelsLoading = isBackendModelsLoading(backendStatus);
+  const shouldAutoRefreshHealth =
+    !backendStatus || !allModelsReady || isModelsLoading;
+
+  useEffect(() => {
+    if (!shouldAutoRefreshHealth) return undefined;
+
+    const pollIntervalMs = isModelsLoading ? 6000 : 12000;
+    const intervalId = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      refreshBackendHealth();
+    }, pollIntervalMs);
+
+    const handleVisibilityChange = () => {
+      if (typeof document !== "undefined" && !document.hidden) {
+        refreshBackendHealth();
+      }
+    };
+
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", handleVisibilityChange);
+    }
+
+    return () => {
+      clearInterval(intervalId);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", handleVisibilityChange);
+      }
+    };
+  }, [shouldAutoRefreshHealth, isModelsLoading, refreshBackendHealth]);
 
   return (
     <div className="space-y-8">
@@ -284,19 +333,27 @@ export default function XrayUpload() {
             <span
               className={`w-2 h-2 rounded-full ${allModelsReady
                 ? "bg-[#178582]"
-                : isInferenceReady
-                  ? "bg-[#BFA181]"
-                  : "bg-[#D97706]"
+                : isModelsLoading
+                  ? "bg-[#178582] animate-pulse"
+                  : isInferenceReady
+                    ? "bg-[#BFA181]"
+                    : "bg-[#D97706]"
                 }`}
             />
             <span className="text-[var(--text-primary)]">
-              {allModelsReady
-                ? `${backendStatus.inference_source || "Server"} • Both Models Ready`
-                : isInferenceReady
-                  ? `${backendStatus.inference_source || "Server"} • Partial Model Ready`
-                  : backendStatus?.server_online
-                    ? "AI Models Unavailable"
-                    : "Backend Offline"}
+              {!backendStatus
+                ? "Checking AI Server..."
+                : allModelsReady
+                  ? `${backendStatus.inference_source || "Server"} • Both Models Ready`
+                  : isModelsLoading
+                    ? "Models Initializing"
+                    : isInferenceReady
+                      ? `${backendStatus.inference_source || "Server"} • Partial Model Ready`
+                      : backendStatus.server_online
+                        ? "AI Models Unavailable"
+                        : backendStatus.is_waking_up
+                          ? "Space Waking Up"
+                          : "Backend Offline"}
             </span>
           </div>
           <Link to="/settings">
@@ -308,38 +365,73 @@ export default function XrayUpload() {
         </div>
       </div>
 
-      {backendStatus && (!allModelsReady || !isInferenceReady) && (
-        <div className="p-4 rounded-2xl bg-[#D97706]/10 border border-[#D97706]/35 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+      {(!backendStatus || !allModelsReady || !isInferenceReady || isModelsLoading) && (
+        <div
+          className={`p-4 rounded-2xl border text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+            isModelsLoading
+              ? "bg-[#178582]/10 border-[#178582]/35"
+              : "bg-[#D97706]/10 border-[#D97706]/35"
+          }`}
+        >
           <div className="flex items-start gap-2.5">
-            <AlertCircle className="w-4 h-4 text-[#D97706] shrink-0 mt-0.5" />
+            {isModelsLoading ? (
+              <RefreshCw className="w-4 h-4 text-[#178582] animate-spin shrink-0 mt-0.5" />
+            ) : (
+              <AlertCircle className="w-4 h-4 text-[#D97706] shrink-0 mt-0.5" />
+            )}
             <div className="space-y-0.5">
               <p className="font-bold text-[var(--text-primary)]">
-                {isInferenceReady
-                  ? "One AI model is currently unavailable on the server"
-                  : "AI inference service unavailable"}
+                {!backendStatus
+                  ? "Connecting to AI inference backend..."
+                  : isModelsLoading
+                    ? "Models Initializing"
+                    : !backendStatus.server_online
+                      ? backendStatus.is_waking_up
+                        ? "Hugging Face Space is waking up"
+                        : "AI inference service unavailable"
+                      : isInferenceReady
+                        ? "One AI model is currently unavailable on the server"
+                        : "AI Models Unavailable"}
               </p>
               <p className="text-[var(--text-secondary)]">
-                {!backendStatus.server_online
-                  ? backendStatus.message ||
-                  "Backend server is unreachable or starting up. Predictions are never fabricated."
-                  : [
-                    backendStatus.densenet?.loaded
-                      ? null
-                      : backendStatus.densenet?.error || "DenseNet-169 checkpoint not loaded.",
-                    backendStatus.yolov7_onnx?.loaded
-                      ? null
-                      : backendStatus.yolov7_onnx?.error || "YOLOv7 ONNX model not loaded.",
-                  ]
-                    .filter(Boolean)
-                    .join(" ")}
+                {!backendStatus
+                  ? "Checking DenseNet-169 and YOLOv7 status. Free Hugging Face Spaces sleep after inactivity and may take 30–60 seconds to wake up."
+                  : isModelsLoading
+                    ? backendStatus.message ||
+                      "DenseNet-169 and YOLOv7 checkpoints are loading into memory on the Hugging Face Space. This page checks automatically until inference is ready."
+                    : !backendStatus.server_online
+                      ? backendStatus.message ||
+                        "The free Hugging Face inference Space may be sleeping after inactivity and typically takes 30–60 seconds to start. Predictions are never fabricated."
+                      : [
+                        backendStatus.densenet?.loaded
+                          ? null
+                          : backendStatus.densenet?.error || "DenseNet-169 checkpoint not loaded.",
+                        backendStatus.yolov7_onnx?.loaded
+                          ? null
+                          : backendStatus.yolov7_onnx?.error || "YOLOv7 ONNX model not loaded.",
+                      ]
+                        .filter(Boolean)
+                        .join(" ")}
               </p>
             </div>
           </div>
-          <Link to="/settings" className="shrink-0">
-            <PulseButton variant="outline" size="sm">
-              View Model Status
+          <div className="flex items-center gap-2 shrink-0">
+            <PulseButton
+              type="button"
+              variant="secondary"
+              size="sm"
+              onClick={refreshBackendHealth}
+              disabled={isCheckingHealth}
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isCheckingHealth ? "animate-spin" : ""}`} />
+              <span>{isCheckingHealth ? "Checking Backend..." : "Retry / Wake Backend"}</span>
             </PulseButton>
-          </Link>
+            <Link to="/settings" className="shrink-0">
+              <PulseButton variant="outline" size="sm">
+                View Model Status
+              </PulseButton>
+            </Link>
+          </div>
         </div>
       )}
 

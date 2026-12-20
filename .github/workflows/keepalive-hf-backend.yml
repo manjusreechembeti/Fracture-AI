@@ -1,0 +1,124 @@
+name: Keep Hugging Face Backend Awake
+
+on:
+  schedule:
+    # Runs at 00:00 and 18:00 UTC daily (max 18h gap, well under HF Space's 48h sleep timeout)
+    - cron: "0 */18 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hf-backend-keepalive
+  cancel-in-progress: true
+
+jobs:
+  ping-hf-status:
+    name: Ping Hugging Face /status
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+
+    steps:
+      - name: Query Gradio lightweight /status endpoint
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          STATUS_URL="https://24fe1a4439-fractureai-backend.hf.space/gradio_api/call/status"
+          MAX_ATTEMPTS=2
+
+          for attempt in 1 2; do
+            echo "[Attempt ${attempt}/${MAX_ATTEMPTS}] Sending POST to Gradio /status (no inference or GPU quota)..."
+
+            tmp_post=$(mktemp)
+            http_code=$(curl -sS -o "${tmp_post}" -w "%{http_code}" \
+              --connect-timeout 15 \
+              --max-time 30 \
+              -X POST \
+              -H "Content-Type: application/json" \
+              -d '{"data":[]}' \
+              "${STATUS_URL}" || echo "000")
+
+            if [[ "${http_code}" == "502" || "${http_code}" == "503" || "${http_code}" == "504" || "${http_code}" == "000" ]]; then
+              echo "::warning::Status POST returned HTTP ${http_code} (Space may be waking up or restarting)."
+              rm -f "${tmp_post}"
+              if [[ "${attempt}" -lt "${MAX_ATTEMPTS}" ]]; then
+                echo "Waiting 20s before retry..."
+                sleep 20
+                continue
+              fi
+              echo "::error::Hugging Face backend failed to respond within ${MAX_ATTEMPTS} attempts (HTTP ${http_code})."
+              exit 1
+            fi
+
+            if [[ "${http_code}" -lt 200 || "${http_code}" -ge 300 ]]; then
+              echo "::error::Unexpected HTTP ${http_code} from ${STATUS_URL}."
+              cat "${tmp_post}"
+              rm -f "${tmp_post}"
+              exit 1
+            fi
+
+            event_id=$(python3 -c '
+          import json, sys
+          with open(sys.argv[1], "r", encoding="utf-8") as f:
+              payload = json.load(f)
+          print(payload.get("event_id", ""))
+          ' "${tmp_post}")
+            rm -f "${tmp_post}"
+
+            if [[ -z "${event_id}" ]]; then
+              echo "::error::Missing Gradio event_id in /status response."
+              exit 1
+            fi
+
+            echo "POST succeeded (HTTP ${http_code}). Fetching SSE status result..."
+            tmp_sse=$(mktemp)
+            sse_code=$(curl -sS -o "${tmp_sse}" -w "%{http_code}" \
+              --connect-timeout 15 \
+              --max-time 30 \
+              "${STATUS_URL}/${event_id}" || echo "000")
+
+            if [[ "${sse_code}" -lt 200 || "${sse_code}" -ge 300 ]]; then
+              echo "::error::SSE status fetch returned HTTP ${sse_code}."
+              rm -f "${tmp_sse}"
+              exit 1
+            fi
+
+            python3 -c '
+          import json, sys
+          with open(sys.argv[1], "r", encoding="utf-8") as f:
+              text = f.read()
+
+          is_complete = "event: complete" in text
+          data_payload = None
+          for line in text.splitlines():
+              if line.startswith("data:"):
+                  raw = line[5:].strip()
+                  parsed = json.loads(raw)
+                  if isinstance(parsed, list) and parsed:
+                      data_payload = parsed[0]
+
+          if not is_complete or not isinstance(data_payload, dict):
+              print("ERROR: Incomplete or invalid SSE status response.", file=sys.stderr)
+              sys.exit(1)
+
+          dn_loaded = (data_payload.get("densenet") or {}).get("loaded")
+          yo_loaded = (data_payload.get("yolov7_onnx") or {}).get("loaded")
+          summary = (
+              "status={} health_state={} server_online={} inference_ready={} all_models_ready={} densenet_loaded={} yolo_loaded={}".format(
+                  data_payload.get("status"),
+                  data_payload.get("health_state"),
+                  data_payload.get("server_online"),
+                  data_payload.get("inference_ready"),
+                  data_payload.get("all_models_ready"),
+                  dn_loaded,
+                  yo_loaded,
+              )
+          )
+          print("SUCCESS:", summary)
+          ' "${tmp_sse}"
+            rm -f "${tmp_sse}"
+            echo "Keepalive ping completed successfully."
+            exit 0
+          done
